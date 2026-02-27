@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Rustball - Haxball Clone</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            background: #1a1a2e;
+            color: #eee;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            overflow: hidden;
+        }
+
+        h1 {
+            margin-bottom: 10px;
+            color: #00d9ff;
+            text-shadow: 0 0 10px rgba(0, 217, 255, 0.5);
+        }
+
+        #game-container {
+            position: relative;
+            border-radius: 10px;
+            overflow: hidden;
+            box-shadow: 0 0 30px rgba(0, 0, 0, 0.5);
+        }
+
+        #game-canvas {
+            display: block;
+            background: #2d5a27;
+        }
+
+        #ui-overlay {
+            position: absolute;
+            top: 10px;
+            left: 50%;
+            transform: translateX(-50%);
+            display: flex;
+            gap: 20px;
+            align-items: center;
+        }
+
+        .score {
+            font-size: 32px;
+            font-weight: bold;
+            padding: 5px 20px;
+            border-radius: 5px;
+            min-width: 60px;
+            text-align: center;
+        }
+
+        .score-red {
+            background: rgba(231, 76, 60, 0.9);
+            color: white;
+        }
+
+        .score-blue {
+            background: rgba(52, 152, 219, 0.9);
+            color: white;
+        }
+
+        .score-separator {
+            font-size: 24px;
+            color: white;
+        }
+
+        #controls {
+            margin-top: 20px;
+            display: flex;
+            gap: 15px;
+            flex-wrap: wrap;
+            justify-content: center;
+        }
+
+        button {
+            padding: 10px 20px;
+            font-size: 16px;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+
+        button:hover {
+            transform: scale(1.05);
+        }
+
+        .btn-primary {
+            background: #00d9ff;
+            color: #1a1a2e;
+        }
+
+        .btn-secondary {
+            background: #444;
+            color: #eee;
+        }
+
+        .btn-danger {
+            background: #e74c3c;
+            color: white;
+        }
+
+        #connection-status {
+            margin-top: 10px;
+            padding: 5px 15px;
+            border-radius: 3px;
+            font-size: 14px;
+        }
+
+        .status-connected {
+            background: #27ae60;
+        }
+
+        .status-connecting {
+            background: #f39c12;
+        }
+
+        .status-disconnected {
+            background: #e74c3c;
+        }
+
+        #debug-info {
+            position: fixed;
+            bottom: 10px;
+            left: 10px;
+            background: rgba(0, 0, 0, 0.7);
+            padding: 10px;
+            border-radius: 5px;
+            font-family: monospace;
+            font-size: 12px;
+        }
+
+        #room-input {
+            display: flex;
+            gap: 10px;
+            margin-top: 10px;
+        }
+
+        #room-input input {
+            padding: 10px;
+            border: none;
+            border-radius: 5px;
+            background: #333;
+            color: white;
+            width: 200px;
+        }
+
+        .instructions {
+            margin-top: 20px;
+            text-align: center;
+            color: #888;
+        }
+
+        .key {
+            display: inline-block;
+            padding: 3px 8px;
+            background: #333;
+            border-radius: 3px;
+            font-family: monospace;
+            margin: 0 2px;
+        }
+    </style>
+</head>
+<body>
+    <h1>🎮 Rustball</h1>
+    
+    <div id="game-container">
+        <canvas id="game-canvas" width="840" height="400"></canvas>
+        <div id="ui-overlay">
+            <span class="score score-red" id="score-red">0</span>
+            <span class="score-separator">-</span>
+            <span class="score score-blue" id="score-blue">0</span>
+        </div>
+    </div>
+
+    <div id="controls">
+        <button class="btn-primary" id="btn-play-offline">🎮 Play Offline</button>
+        <button class="btn-secondary" id="btn-reset">🔄 Reset</button>
+    </div>
+
+    <div id="room-input">
+        <input type="text" id="room-id" placeholder="Room ID (e.g., my-room)">
+        <button class="btn-primary" id="btn-connect">🌐 Connect P2P</button>
+        <button class="btn-danger" id="btn-disconnect" style="display: none;">❌ Disconnect</button>
+    </div>
+
+    <div id="connection-status" class="status-disconnected">Offline Mode</div>
+
+    <div class="instructions">
+        <p>Move: <span class="key">W</span><span class="key">A</span><span class="key">S</span><span class="key">D</span> or Arrow Keys</p>
+        <p>Kick: <span class="key">Space</span> or <span class="key">X</span></p>
+    </div>
+
+    <div id="debug-info">
+        <div>Tick: <span id="debug-tick">0</span></div>
+        <div>FPS: <span id="debug-fps">0</span></div>
+        <div>Input: <span id="debug-input">0</span></div>
+    </div>
+
+    <script type="module" src="./game.js"></script>
+</body>
+</html>
