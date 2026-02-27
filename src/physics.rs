@@ -5,48 +5,86 @@
 //! - Colisão círculo-segmento (paredes e gols)
 //! - Resolução de colisões com coeficiente de restituição
 //! - Fricção e damping
+//! - Sistema de filtros de colisão via bitmasks
 
 use crate::math::Vec2;
 use serde::{Deserialize, Serialize};
 
-/// Constantes de física do jogo (ajustáveis para gameplay)
+/// Constantes de física do jogo (apenas timestep e bias)
 pub mod constants {
     /// Tempo de um frame em segundos (60 FPS)
     pub const DT: f32 = 1.0 / 60.0;
-    
-    /// Dimensões do campo
-    pub const FIELD_WIDTH: f32 = 840.0;
-    pub const FIELD_HEIGHT: f32 = 400.0;
-    
-    /// Dimensões do gol
-    pub const GOAL_WIDTH: f32 = 10.0;
-    pub const GOAL_HEIGHT: f32 = 140.0;
-    
-    /// Propriedades do jogador
-    pub const PLAYER_RADIUS: f32 = 15.0;
-    pub const PLAYER_MASS: f32 = 1.0;
-    pub const PLAYER_ACCELERATION: f32 = 0.1;
-    pub const PLAYER_MAX_SPEED: f32 = 5.0;
-    pub const PLAYER_DAMPING: f32 = 0.96;
-    pub const PLAYER_KICK_STRENGTH: f32 = 5.0;
-    pub const PLAYER_KICK_RADIUS: f32 = 28.0; // Aumentado para garantir chute quando encostado (15 + 10 + margem)
-    
-    /// Propriedades da bola
-    pub const BALL_RADIUS: f32 = 10.0;
-    pub const BALL_MASS: f32 = 0.5;
-    pub const BALL_DAMPING: f32 = 0.99;
-    pub const BALL_MAX_SPEED: f32 = 15.0;
-    
-    /// Coeficiente de restituição (elasticidade das colisões)
-    pub const RESTITUTION_PLAYER_BALL: f32 = 0.5;
-    pub const RESTITUTION_PLAYER_PLAYER: f32 = 0.5;
-    pub const RESTITUTION_WALL: f32 = 0.7;
     
     /// Separação mínima após colisão (evita overlap)
     pub const COLLISION_BIAS: f32 = 0.01;
 }
 
+/// Bitmasks de colisão para o sistema de filtros
+pub mod collision_groups {
+    /// Bola
+    pub const C_BALL: u32 = 1;
+    /// Time vermelho
+    pub const C_RED: u32 = 2;
+    /// Time azul
+    pub const C_BLUE: u32 = 4;
+    /// Paredes estáticas
+    pub const C_WALL: u32 = 8;
+    /// Todos os grupos (máscara universal)
+    pub const C_ALL: u32 = 255;
+}
+
+use collision_groups::*;
 use constants::*;
+
+/// Configuração do jogador (carregada do JSON)
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PlayerConfig {
+    pub radius: f32,
+    pub mass: f32,
+    pub acceleration: f32,
+    pub max_speed: f32,
+    pub damping: f32,
+    pub kick_strength: f32,
+    pub kick_radius: f32,
+}
+
+impl Default for PlayerConfig {
+    fn default() -> Self {
+        Self {
+            radius: 15.0,
+            mass: 1.0,
+            acceleration: 0.1,
+            max_speed: 5.0,
+            damping: 0.96,
+            kick_strength: 5.0,
+            kick_radius: 28.0,
+        }
+    }
+}
+
+/// Configuração da bola (carregada do JSON)
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BallConfig {
+    pub radius: f32,
+    pub mass: f32,
+    pub damping: f32,
+    pub max_speed: f32,
+    pub bounciness: f32,
+    pub color: [f32; 4], // RGBA normalizado (usado no frontend)
+}
+
+impl Default for BallConfig {
+    fn default() -> Self {
+        Self {
+            radius: 10.0,
+            mass: 0.5,
+            damping: 0.99,
+            max_speed: 15.0,
+            bounciness: 0.5,
+            color: [1.0, 1.0, 1.0, 1.0], // Branco
+        }
+    }
+}
 
 /// Bitmask de inputs do jogador
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +146,10 @@ pub struct Player {
     pub team: u8, // 0 = time vermelho, 1 = time azul
     pub is_holding_kick: bool, // Se está segurando a tecla de chute
     pub kick_ready: bool, // Se o chute está "carregado" (pronto para disparar no contato)
+    /// Grupo de colisão (quem eu sou)
+    pub c_group: u32,
+    /// Máscara de colisão (com quem eu colido)
+    pub c_mask: u32,
 }
 
 impl Default for Player {
@@ -115,38 +157,43 @@ impl Default for Player {
         Self {
             pos: Vec2::ZERO,
             vel: Vec2::ZERO,
-            radius: PLAYER_RADIUS,
-            mass: PLAYER_MASS,
+            radius: 15.0,
+            mass: 1.0,
             team: 0,
             is_holding_kick: false,
             kick_ready: false,
+            c_group: C_RED,
+            c_mask: C_ALL,
         }
     }
 }
 
 impl Player {
-    pub fn new(pos: Vec2, team: u8) -> Self {
+    pub fn new(pos: Vec2, team: u8, config: &PlayerConfig) -> Self {
+        let c_group = if team == 0 { C_RED } else { C_BLUE };
         Self {
             pos,
             vel: Vec2::ZERO,
-            radius: PLAYER_RADIUS,
-            mass: PLAYER_MASS,
+            radius: config.radius,
+            mass: config.mass,
             team,
             is_holding_kick: false,
             kick_ready: false,
+            c_group,
+            c_mask: C_ALL,
         }
     }
 
     /// Aplica input ao jogador
-    pub fn apply_input(&mut self, input: PlayerInput) {
+    pub fn apply_input(&mut self, input: PlayerInput, config: &PlayerConfig) {
         let dir = input.get_direction();
-        self.vel += dir * PLAYER_ACCELERATION;
+        self.vel += dir * config.acceleration;
         
         // Limita velocidade máxima
         let speed_sq = self.vel.length_squared();
-        let max_sq = PLAYER_MAX_SPEED * PLAYER_MAX_SPEED;
+        let max_sq = config.max_speed * config.max_speed;
         if speed_sq > max_sq {
-            self.vel = self.vel.normalize_with_length_sq(speed_sq) * PLAYER_MAX_SPEED;
+            self.vel = self.vel.normalize_with_length_sq(speed_sq) * config.max_speed;
         }
     }
 
@@ -168,9 +215,9 @@ impl Player {
     }
 
     /// Atualiza posição e aplica damping
-    pub fn update(&mut self) {
+    pub fn update(&mut self, config: &PlayerConfig) {
         self.pos += self.vel;
-        self.vel *= PLAYER_DAMPING;
+        self.vel *= config.damping;
     }
 
     /// Verifica se pode chutar (está segurando tecla e chute está carregado)
@@ -186,59 +233,83 @@ pub struct Ball {
     pub vel: Vec2,
     pub radius: f32,
     pub mass: f32,
+    /// Grupo de colisão (quem eu sou)
+    pub c_group: u32,
+    /// Máscara de colisão (com quem eu colido)
+    pub c_mask: u32,
 }
 
 impl Default for Ball {
     fn default() -> Self {
         Self {
-            pos: Vec2::new(FIELD_WIDTH / 2.0, FIELD_HEIGHT / 2.0),
+            pos: Vec2::new(420.0, 200.0),
             vel: Vec2::ZERO,
-            radius: BALL_RADIUS,
-            mass: BALL_MASS,
+            radius: 10.0,
+            mass: 0.5,
+            c_group: C_BALL,
+            c_mask: C_ALL,
         }
     }
 }
 
 impl Ball {
-    pub fn new(pos: Vec2) -> Self {
+    pub fn new(pos: Vec2, config: &BallConfig) -> Self {
         Self {
             pos,
             vel: Vec2::ZERO,
-            radius: BALL_RADIUS,
-            mass: BALL_MASS,
+            radius: config.radius,
+            mass: config.mass,
+            c_group: C_BALL,
+            c_mask: C_ALL,
         }
     }
 
     /// Atualiza posição e aplica damping
-    pub fn update(&mut self) {
+    pub fn update(&mut self, config: &BallConfig) {
         self.pos += self.vel;
-        self.vel *= BALL_DAMPING;
+        self.vel *= config.damping;
         
         // Limita velocidade máxima
         let speed_sq = self.vel.length_squared();
-        let max_sq = BALL_MAX_SPEED * BALL_MAX_SPEED;
+        let max_sq = config.max_speed * config.max_speed;
         if speed_sq > max_sq {
-            self.vel = self.vel.normalize_with_length_sq(speed_sq) * BALL_MAX_SPEED;
+            self.vel = self.vel.normalize_with_length_sq(speed_sq) * config.max_speed;
         }
     }
 
     /// Reseta a bola para o centro
-    pub fn reset(&mut self) {
-        self.pos = Vec2::new(FIELD_WIDTH / 2.0, FIELD_HEIGHT / 2.0);
+    pub fn reset(&mut self, field_width: f32, field_height: f32) {
+        self.pos = Vec2::new(field_width / 2.0, field_height / 2.0);
         self.vel = Vec2::ZERO;
     }
 }
 
 /// Segmento de linha para paredes
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Segment {
     pub start: Vec2,
     pub end: Vec2,
+    /// Grupo de colisão (quem eu sou)
+    pub c_group: u32,
+    /// Máscara de colisão (com quem eu colido)
+    pub c_mask: u32,
+    /// Coeficiente de restituição (bounciness)
+    pub bounciness: f32,
 }
 
 impl Segment {
     pub fn new(start: Vec2, end: Vec2) -> Self {
-        Self { start, end }
+        Self { 
+            start, 
+            end,
+            c_group: C_WALL,
+            c_mask: C_ALL,
+            bounciness: 0.7,
+        }
+    }
+    
+    pub fn with_collision(start: Vec2, end: Vec2, c_group: u32, c_mask: u32, bounciness: f32) -> Self {
+        Self { start, end, c_group, c_mask, bounciness }
     }
 
     /// Calcula o ponto mais próximo do segmento a um ponto dado
@@ -262,10 +333,45 @@ impl Segment {
     }
 }
 
+/// Círculo estático para colisão (decorativo como postes de gol)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CircleCollider {
+    pub pos: Vec2,
+    pub radius: f32,
+    /// Grupo de colisão (quem eu sou)
+    pub c_group: u32,
+    /// Máscara de colisão (com quem eu colido)
+    pub c_mask: u32,
+    /// Coeficiente de restituição (bounciness)
+    pub bounciness: f32,
+}
+
+impl CircleCollider {
+    pub fn new(pos: Vec2, radius: f32) -> Self {
+        Self {
+            pos,
+            radius,
+            c_group: C_WALL,
+            c_mask: C_ALL,
+            bounciness: 0.7,
+        }
+    }
+    
+    pub fn with_collision(pos: Vec2, radius: f32, c_group: u32, c_mask: u32, bounciness: f32) -> Self {
+        Self { pos, radius, c_group, c_mask, bounciness }
+    }
+}
+
 /// Sistema de colisão
 pub struct CollisionSystem;
 
 impl CollisionSystem {
+    /// Verifica se dois objetos devem colidir baseado em suas bitmasks
+    #[inline]
+    pub fn should_collide(a_group: u32, a_mask: u32, b_group: u32, b_mask: u32) -> bool {
+        (a_mask & b_group) != 0 && (b_mask & a_group) != 0
+    }
+    
     /// Verifica colisão entre dois círculos usando distância ao quadrado
     /// Retorna (colidiu, profundidade_penetração, normal)
     #[inline]
@@ -290,6 +396,25 @@ impl CollisionSystem {
             None
         }
     }
+    
+    /// Verifica colisão entre dois círculos com filtro de bitmask
+    #[inline]
+    pub fn circle_circle_filtered(
+        pos1: Vec2,
+        radius1: f32,
+        c_group1: u32,
+        c_mask1: u32,
+        pos2: Vec2,
+        radius2: f32,
+        c_group2: u32,
+        c_mask2: u32,
+    ) -> Option<(f32, Vec2)> {
+        // Early exit se as máscaras não permitem colisão
+        if !Self::should_collide(c_group1, c_mask1, c_group2, c_mask2) {
+            return None;
+        }
+        Self::circle_circle(pos1, radius1, pos2, radius2)
+    }
 
     /// Verifica colisão círculo-segmento
     #[inline]
@@ -307,6 +432,38 @@ impl CollisionSystem {
         } else {
             None
         }
+    }
+    
+    /// Verifica colisão círculo-segmento com filtro de bitmask
+    #[inline]
+    pub fn circle_segment_filtered(
+        pos: Vec2,
+        radius: f32,
+        c_group: u32,
+        c_mask: u32,
+        segment: &Segment,
+    ) -> Option<(f32, Vec2)> {
+        // Early exit se as máscaras não permitem colisão
+        if !Self::should_collide(c_group, c_mask, segment.c_group, segment.c_mask) {
+            return None;
+        }
+        Self::circle_segment(pos, radius, segment)
+    }
+    
+    /// Verifica colisão círculo-círculo estático (collider)
+    #[inline]
+    pub fn circle_collider_filtered(
+        pos: Vec2,
+        radius: f32,
+        c_group: u32,
+        c_mask: u32,
+        collider: &CircleCollider,
+    ) -> Option<(f32, Vec2)> {
+        // Early exit se as máscaras não permitem colisão
+        if !Self::should_collide(c_group, c_mask, collider.c_group, collider.c_mask) {
+            return None;
+        }
+        Self::circle_circle(pos, radius, collider.pos, collider.radius)
     }
 
     /// Resolve colisão entre dois corpos circulares (conservação de momento)
@@ -327,11 +484,11 @@ impl CollisionSystem {
         *pos1 -= normal * (separation * mass2 / total_mass);
         *pos2 += normal * (separation * mass1 / total_mass);
 
-        // Calcula velocidade relativa
-        let rel_vel = *vel1 - *vel2;
+        // Calcula velocidade relativa (velocidade do corpo 2 em relação ao corpo 1)
+        let rel_vel = *vel2 - *vel1;
         let rel_vel_normal = rel_vel.dot(normal);
 
-        // Não resolve se os objetos estão se separando
+        // Não resolve se os objetos estão se separando (rel_vel_normal > 0 significa separação)
         if rel_vel_normal > 0.0 {
             return;
         }
@@ -341,8 +498,8 @@ impl CollisionSystem {
 
         // Aplica impulso
         let impulse = normal * j;
-        *vel1 += impulse / mass1;
-        *vel2 -= impulse / mass2;
+        *vel1 -= impulse / mass1;
+        *vel2 += impulse / mass2;
     }
 
     /// Resolve colisão de um corpo com uma parede estática
@@ -364,61 +521,74 @@ impl CollisionSystem {
     }
 }
 
-/// Paredes do campo (geradas uma vez)
+/// Paredes do campo (agora carregadas do Stadium)
+/// Esta estrutura é mantida para retrocompatibilidade e é usada quando não há Stadium carregado
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FieldWalls {
-    pub walls: Vec<Segment>,
-}
-
-impl Default for FieldWalls {
-    fn default() -> Self {
-        Self::new()
-    }
+    pub segments: Vec<Segment>,
+    pub circles: Vec<CircleCollider>,
+    pub field_width: f32,
+    pub field_height: f32,
+    pub goal_width: f32,
+    pub goal_height: f32,
 }
 
 impl FieldWalls {
+    /// Cria um campo padrão (usado quando não há Stadium carregado)
     pub fn new() -> Self {
-        let mut walls = Vec::new();
+        Self::with_dimensions(840.0, 400.0, 10.0, 140.0)
+    }
+    
+    /// Cria um campo com dimensões customizadas
+    pub fn with_dimensions(field_width: f32, field_height: f32, goal_width: f32, goal_height: f32) -> Self {
+        let mut segments = Vec::new();
         
-        let w = FIELD_WIDTH;
-        let h = FIELD_HEIGHT;
-        let gw = GOAL_WIDTH;
-        let gh = GOAL_HEIGHT;
+        let w = field_width;
+        let h = field_height;
+        let gw = goal_width;
+        let gh = goal_height;
         let goal_y_start = (h - gh) / 2.0;
         let goal_y_end = goal_y_start + gh;
 
         // Parede superior
-        walls.push(Segment::new(Vec2::new(0.0, 0.0), Vec2::new(w, 0.0)));
+        segments.push(Segment::new(Vec2::new(0.0, 0.0), Vec2::new(w, 0.0)));
         
         // Parede inferior
-        walls.push(Segment::new(Vec2::new(0.0, h), Vec2::new(w, h)));
+        segments.push(Segment::new(Vec2::new(0.0, h), Vec2::new(w, h)));
         
         // Parede esquerda (com abertura para o gol)
-        walls.push(Segment::new(Vec2::new(0.0, 0.0), Vec2::new(0.0, goal_y_start)));
-        walls.push(Segment::new(Vec2::new(0.0, goal_y_end), Vec2::new(0.0, h)));
+        segments.push(Segment::new(Vec2::new(0.0, 0.0), Vec2::new(0.0, goal_y_start)));
+        segments.push(Segment::new(Vec2::new(0.0, goal_y_end), Vec2::new(0.0, h)));
         
         // Gol esquerdo (fundo e lados)
-        walls.push(Segment::new(Vec2::new(-gw, goal_y_start), Vec2::new(-gw, goal_y_end)));
-        walls.push(Segment::new(Vec2::new(-gw, goal_y_start), Vec2::new(0.0, goal_y_start)));
-        walls.push(Segment::new(Vec2::new(-gw, goal_y_end), Vec2::new(0.0, goal_y_end)));
+        segments.push(Segment::new(Vec2::new(-gw, goal_y_start), Vec2::new(-gw, goal_y_end)));
+        segments.push(Segment::new(Vec2::new(-gw, goal_y_start), Vec2::new(0.0, goal_y_start)));
+        segments.push(Segment::new(Vec2::new(-gw, goal_y_end), Vec2::new(0.0, goal_y_end)));
         
         // Parede direita (com abertura para o gol)
-        walls.push(Segment::new(Vec2::new(w, 0.0), Vec2::new(w, goal_y_start)));
-        walls.push(Segment::new(Vec2::new(w, goal_y_end), Vec2::new(w, h)));
+        segments.push(Segment::new(Vec2::new(w, 0.0), Vec2::new(w, goal_y_start)));
+        segments.push(Segment::new(Vec2::new(w, goal_y_end), Vec2::new(w, h)));
         
         // Gol direito (fundo e lados)
-        walls.push(Segment::new(Vec2::new(w + gw, goal_y_start), Vec2::new(w + gw, goal_y_end)));
-        walls.push(Segment::new(Vec2::new(w, goal_y_start), Vec2::new(w + gw, goal_y_start)));
-        walls.push(Segment::new(Vec2::new(w, goal_y_end), Vec2::new(w + gw, goal_y_end)));
+        segments.push(Segment::new(Vec2::new(w + gw, goal_y_start), Vec2::new(w + gw, goal_y_end)));
+        segments.push(Segment::new(Vec2::new(w, goal_y_start), Vec2::new(w + gw, goal_y_start)));
+        segments.push(Segment::new(Vec2::new(w, goal_y_end), Vec2::new(w + gw, goal_y_end)));
 
-        Self { walls }
+        Self { 
+            segments, 
+            circles: Vec::new(),
+            field_width,
+            field_height,
+            goal_width,
+            goal_height,
+        }
     }
     
     /// Verifica se a bola está dentro de um dos gols
     /// Retorna: 0 = sem gol, 1 = gol do time vermelho (bola no gol esquerdo), 2 = gol do time azul
     pub fn check_goal(&self, ball_pos: Vec2) -> u8 {
-        let gh = GOAL_HEIGHT;
-        let goal_y_start = (FIELD_HEIGHT - gh) / 2.0;
-        let goal_y_end = goal_y_start + gh;
+        let goal_y_start = (self.field_height - self.goal_height) / 2.0;
+        let goal_y_end = goal_y_start + self.goal_height;
         
         // Gol esquerdo (time azul marca)
         if ball_pos.x < 0.0 && ball_pos.y > goal_y_start && ball_pos.y < goal_y_end {
@@ -426,7 +596,7 @@ impl FieldWalls {
         }
         
         // Gol direito (time vermelho marca)
-        if ball_pos.x > FIELD_WIDTH && ball_pos.y > goal_y_start && ball_pos.y < goal_y_end {
+        if ball_pos.x > self.field_width && ball_pos.y > goal_y_start && ball_pos.y < goal_y_end {
             return 1; // Time vermelho marcou
         }
         
@@ -440,14 +610,14 @@ impl FieldWalls {
 /// - Jogador deve segurar tecla de chute para "carregar"
 /// - Quando a bola entra no raio de chute, o chute é executado
 /// - Após chutar, precisa soltar e pressionar novamente para chutar de novo
-pub fn apply_kick(player: &mut Player, ball: &mut Ball) {
+pub fn apply_kick(player: &mut Player, ball: &mut Ball, config: &PlayerConfig) {
     // Só chuta se o chute estiver carregado (segurando tecla + não chutou ainda)
     if !player.can_kick() {
         return;
     }
 
     let dist_sq = player.pos.distance_squared(ball.pos);
-    let kick_range = PLAYER_KICK_RADIUS;
+    let kick_range = config.kick_radius;
     let kick_range_sq = kick_range * kick_range;
 
     if dist_sq <= kick_range_sq && dist_sq > 0.0 {
@@ -455,7 +625,7 @@ pub fn apply_kick(player: &mut Player, ball: &mut Ball) {
         let kick_dir = (ball.pos - player.pos).normalize();
         
         // Aplica força do chute
-        ball.vel += kick_dir * PLAYER_KICK_STRENGTH;
+        ball.vel += kick_dir * config.kick_strength;
         
         // Descarrega o chute (precisa soltar e pressionar de novo)
         player.kick_ready = false;

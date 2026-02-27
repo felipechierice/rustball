@@ -3,6 +3,7 @@
  * 
  * Este módulo gerencia:
  * - Carregamento do WASM
+ * - Carregamento dinâmico do Stadium (JSON)
  * - Loop de renderização (requestAnimationFrame)
  * - Captura de input do teclado
  * - Comunicação com a engine Rust
@@ -20,6 +21,11 @@ let frameCount = 0;
 let lastFpsUpdate = 0;
 let currentFps = 0;
 
+// Fixed Timestep para 60Hz (determinismo)
+const FIXED_TIMESTEP = 1000 / 60; // 16.666ms
+const MAX_DELTA_TIME = 250; // Trava para evitar "espiral da morte"
+let accumulator = 0;
+
 // Estado do input (bitmask)
 let inputState = 0;
 
@@ -30,18 +36,18 @@ let INPUT_LEFT = 4;
 let INPUT_RIGHT = 8;
 let INPUT_KICK = 16;
 
-// Raio de chute (será definido pelo WASM)
-let KICK_RADIUS = 25;
+// Dados visuais do Stadium (carregados dinamicamente)
+let stadiumVisuals = null;
 
-// Cores
-const COLORS = {
+// Cores padrão (serão sobrescritas pelo Stadium)
+let COLORS = {
     field: '#2d5a27',
     fieldLines: '#4a8b3d',
     playerRed: '#e74c3c',
     playerRedOutline: '#c0392b',
     playerBlue: '#3498db',
     playerBlueOutline: '#2980b9',
-    ball: '#ecf0f1',
+    ball: '#ffffff',
     ballOutline: '#bdc3c7',
     goal: '#f1c40f',
     goalNet: 'rgba(255, 255, 255, 0.3)',
@@ -64,14 +70,43 @@ async function initWasm() {
         INPUT_RIGHT = wasm.input_right();
         INPUT_KICK = wasm.input_kick();
         
-        // Obtém raio de chute
-        KICK_RADIUS = wasm.kick_radius();
-        
         console.log('WASM module loaded successfully!');
         return true;
     } catch (e) {
         console.error('Failed to load WASM module:', e);
         console.log('Running in demo mode without WASM');
+        return false;
+    }
+}
+
+/**
+ * Carrega o Stadium JSON e envia para o WASM
+ */
+async function loadStadium(mapPath = 'default_map.json') {
+    try {
+        const response = await fetch(mapPath);
+        if (!response.ok) {
+            throw new Error(`Failed to fetch ${mapPath}: ${response.status}`);
+        }
+        const jsonStr = await response.text();
+        
+        if (game && game.load_stadium) {
+            game.load_stadium(jsonStr);
+            
+            // Obtém dados visuais do stadium
+            stadiumVisuals = game.get_stadium_visuals();
+            
+            // Atualiza cores baseadas no stadium
+            if (stadiumVisuals) {
+                COLORS.field = stadiumVisuals.bg_color || COLORS.field;
+                COLORS.ball = stadiumVisuals.ball_color || COLORS.ball;
+            }
+            
+            console.log('Stadium loaded:', stadiumVisuals?.name);
+        }
+        return true;
+    } catch (e) {
+        console.error('Failed to load stadium:', e);
         return false;
     }
 }
@@ -260,11 +295,132 @@ function updateConnectionStatus(text, state) {
  * Desenha o campo
  */
 function drawField(fieldWidth, fieldHeight, goalWidth, goalHeight) {
-    // Fundo do campo
+    // Fundo do campo (cor dinâmica do Stadium)
     ctx.fillStyle = COLORS.field;
     ctx.fillRect(0, 0, fieldWidth, fieldHeight);
 
-    // Linhas do campo
+    // Desenha shapes visuais do Stadium
+    if (stadiumVisuals && stadiumVisuals.shapes) {
+        for (const shape of stadiumVisuals.shapes) {
+            if (!shape.visible) continue;
+            drawStadiumShape(shape);
+        }
+    } else {
+        // Fallback: linhas padrão do campo
+        drawDefaultFieldLines(fieldWidth, fieldHeight);
+    }
+
+    // Gols (sempre desenhados)
+    drawGoals(fieldWidth, fieldHeight, goalWidth, goalHeight);
+
+    // Bordas do campo
+    ctx.strokeStyle = COLORS.fieldLines;
+    ctx.lineWidth = 3;
+    ctx.strokeRect(0, 0, fieldWidth, fieldHeight);
+}
+
+/**
+ * Desenha uma shape do Stadium
+ */
+function drawStadiumShape(shape) {
+    ctx.save();
+    
+    const color = shape.color || null;
+    const borderColor = shape.border_color || COLORS.fieldLines;
+    const borderWidth = shape.border_width || 2;
+    
+    ctx.strokeStyle = borderColor;
+    ctx.lineWidth = borderWidth;
+    
+    if (color) {
+        ctx.fillStyle = color;
+    }
+    
+    switch (shape.shape_type) {
+        case 'segment':
+            if (shape.p0 && shape.p1) {
+                ctx.beginPath();
+                ctx.moveTo(shape.p0[0], shape.p0[1]);
+                ctx.lineTo(shape.p1[0], shape.p1[1]);
+                ctx.stroke();
+            }
+            break;
+            
+        case 'circle':
+            if (shape.pos && shape.radius) {
+                const r = shape.radius[0];
+                ctx.beginPath();
+                ctx.arc(shape.pos[0], shape.pos[1], r, 0, Math.PI * 2);
+                if (color) ctx.fill();
+                ctx.stroke();
+            }
+            break;
+            
+        case 'arc':
+            if (shape.pos && shape.radius && shape.start_angle !== undefined && shape.end_angle !== undefined) {
+                const rx = shape.radius[0];
+                const ry = shape.radius.length > 1 ? shape.radius[1] : rx;
+                const startRad = shape.start_angle * Math.PI / 180;
+                const endRad = shape.end_angle * Math.PI / 180;
+                
+                ctx.beginPath();
+                if (rx === ry) {
+                    // Arco circular
+                    ctx.arc(shape.pos[0], shape.pos[1], rx, startRad, endRad);
+                } else {
+                    // Arco elíptico
+                    ctx.ellipse(shape.pos[0], shape.pos[1], rx, ry, 0, startRad, endRad);
+                }
+                if (color) ctx.fill();
+                ctx.stroke();
+            }
+            break;
+            
+        case 'ellipse':
+            if (shape.pos && shape.radius) {
+                const rx = shape.radius[0];
+                const ry = shape.radius.length > 1 ? shape.radius[1] : rx;
+                ctx.beginPath();
+                ctx.ellipse(shape.pos[0], shape.pos[1], rx, ry, 0, 0, Math.PI * 2);
+                if (color) ctx.fill();
+                ctx.stroke();
+            }
+            break;
+            
+        case 'rect':
+            if (shape.p0 && shape.p1) {
+                const x = shape.p0[0];
+                const y = shape.p0[1];
+                const w = shape.p1[0] - shape.p0[0];
+                const h = shape.p1[1] - shape.p0[1];
+                if (color) {
+                    ctx.fillRect(x, y, w, h);
+                }
+                ctx.strokeRect(x, y, w, h);
+            }
+            break;
+            
+        case 'poly':
+            if (shape.vertices && shape.vertices.length >= 2) {
+                ctx.beginPath();
+                ctx.moveTo(shape.vertices[0][0], shape.vertices[0][1]);
+                for (let i = 1; i < shape.vertices.length; i++) {
+                    ctx.lineTo(shape.vertices[i][0], shape.vertices[i][1]);
+                }
+                ctx.closePath();
+                if (color) ctx.fill();
+                ctx.stroke();
+            }
+            break;
+    }
+    
+    ctx.restore();
+}
+
+/**
+ * Desenha linhas padrão do campo (fallback)
+ */
+function drawDefaultFieldLines(fieldWidth, fieldHeight) {
     ctx.strokeStyle = COLORS.fieldLines;
     ctx.lineWidth = 2;
 
@@ -284,8 +440,12 @@ function drawField(fieldWidth, fieldHeight, goalWidth, goalHeight) {
     ctx.beginPath();
     ctx.arc(fieldWidth / 2, fieldHeight / 2, 5, 0, Math.PI * 2);
     ctx.fill();
+}
 
-    // Gols
+/**
+ * Desenha os gols
+ */
+function drawGoals(fieldWidth, fieldHeight, goalWidth, goalHeight) {
     const goalYStart = (fieldHeight - goalHeight) / 2;
     
     // Gol esquerdo
@@ -310,17 +470,12 @@ function drawField(fieldWidth, fieldHeight, goalWidth, goalHeight) {
     ctx.lineTo(fieldWidth + goalWidth, goalYStart + goalHeight);
     ctx.lineTo(fieldWidth, goalYStart + goalHeight);
     ctx.stroke();
-
-    // Bordas do campo
-    ctx.strokeStyle = COLORS.fieldLines;
-    ctx.lineWidth = 3;
-    ctx.strokeRect(0, 0, fieldWidth, fieldHeight);
 }
 
 /**
  * Desenha um jogador
  */
-function drawPlayer(x, y, radius, team, holdingKick) {
+function drawPlayer(x, y, radius, team, holdingKick, kickRadius) {
     const color = team === 0 ? COLORS.playerRed : COLORS.playerBlue;
     const outline = team === 0 ? COLORS.playerRedOutline : COLORS.playerBlueOutline;
 
@@ -329,7 +484,7 @@ function drawPlayer(x, y, radius, team, holdingKick) {
         ctx.strokeStyle = COLORS.kickCircle;
         ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.arc(x, y, KICK_RADIUS, 0, Math.PI * 2);
+        ctx.arc(x, y, kickRadius, 0, Math.PI * 2);
         ctx.stroke();
     }
 
@@ -388,10 +543,20 @@ function drawBall(x, y, radius) {
 
 /**
  * Loop principal de renderização
+ * 
+ * Implementa Fixed Timestep Accumulator para garantir determinismo:
+ * - Física roda em passos fixos de 60Hz (16.666ms)
+ * - Renderização roda livremente (taxa do monitor)
+ * - Evita desync entre clientes com diferentes refresh rates
  */
 function gameLoop(timestamp) {
-    const deltaTime = timestamp - lastTime;
+    let deltaTime = timestamp - lastTime;
     lastTime = timestamp;
+
+    // Trava deltaTime para evitar "espiral da morte" se a aba perder foco
+    if (deltaTime > MAX_DELTA_TIME) {
+        deltaTime = MAX_DELTA_TIME;
+    }
 
     // Calcula FPS
     frameCount++;
@@ -402,11 +567,17 @@ function gameLoop(timestamp) {
     }
 
     if (game) {
-        // Envia input e atualiza jogo
-        game.set_input(inputState);
-        game.update(deltaTime);
+        // Acumula tempo real passado
+        accumulator += deltaTime;
 
-        // Obtém estado para renderização
+        // Processa física em passos fixos de 60Hz
+        while (accumulator >= FIXED_TIMESTEP) {
+            game.set_input(inputState);
+            game.update(FIXED_TIMESTEP);
+            accumulator -= FIXED_TIMESTEP;
+        }
+
+        // Renderização visual (roda livremente)
         const state = game.get_render_state();
         
         // Obtém dimensões do campo
@@ -414,6 +585,7 @@ function gameLoop(timestamp) {
         const fieldHeight = game.field_height();
         const goalWidth = game.goal_width();
         const goalHeight = game.goal_height();
+        const kickRadius = state.kick_radius();
 
         // Limpa canvas
         ctx.clearRect(-50, 0, canvas.width + 100, canvas.height);
@@ -433,7 +605,8 @@ function gameLoop(timestamp) {
                 state.player_y(i),
                 state.player_radius(i),
                 state.player_team(i),
-                state.player_holding_kick(i)
+                state.player_holding_kick(i),
+                kickRadius
             );
         }
 
@@ -477,6 +650,9 @@ async function main() {
     
     // Cria jogo
     createGame();
+
+    // Carrega o stadium padrão
+    await loadStadium('default_map.json');
 
     // Configura input e UI
     setupInput();

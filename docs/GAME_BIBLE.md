@@ -2,7 +2,7 @@
 
 ## 1. Visão Geral do Projeto
 
-O **Rustball** é uma Prova de Conceito (POC) e futuro motor de jogo projetado para replicar a mecânica, a física e a arquitetura de rede do aclamado jogo de navegador **Haxball**.
+O **Rustball** é um motor de jogo projetado para replicar a mecânica, a física e a arquitetura de rede do aclamado jogo de navegador **Haxball**.
 O objetivo principal não é apenas criar um jogo de futebol de botões, mas sim construir um sistema de **multiplayer competitivo P2P com latência percebida de zero milissegundos**, independentemente da distância entre os jogadores.
 
 Para atingir isso, o jogo abandona o modelo tradicional de Servidor Autoritativo (Client-Server) e adota a arquitetura de **Lockstep com Rollback Determinístico**, combinada com uma técnica agressiva de **Predição e Extrapolação Visual do Futuro**.

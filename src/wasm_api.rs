@@ -5,7 +5,8 @@
 
 use crate::game_state::{advance_frame, simulate_future, FrameInput, GameState};
 use crate::network::{ConnectionState, NetworkManager};
-use crate::physics::{constants::*, FieldWalls, PlayerInput};
+use crate::physics::{BallConfig, FieldWalls, PlayerConfig, PlayerInput};
+use crate::stadium::{BakedStadium, RenderShape, Stadium};
 
 use wasm_bindgen::prelude::*;
 use std::cell::RefCell;
@@ -21,8 +22,17 @@ pub struct RustballGame {
     /// Estado do jogo (autoritativo)
     game_state: GameState,
     
-    /// Paredes do campo
+    /// Paredes do campo (colisores físicos)
     walls: FieldWalls,
+    
+    /// Configuração do jogador
+    player_config: PlayerConfig,
+    
+    /// Configuração da bola
+    ball_config: BallConfig,
+    
+    /// Estádio carregado (para dados visuais)
+    stadium: Option<BakedStadium>,
     
     /// Gerenciador de rede
     network: NetworkManager,
@@ -54,14 +64,87 @@ impl RustballGame {
         
         log::info!("RustballGame initialized!");
         
+        let player_config = PlayerConfig::default();
+        let ball_config = BallConfig::default();
+        let walls = FieldWalls::new();
+        
         Self {
-            game_state: GameState::new(1), // 1 jogador no modo offline
-            walls: FieldWalls::new(),
+            game_state: GameState::new(1, &player_config, &ball_config, 840.0, 400.0),
+            walls,
+            player_config,
+            ball_config,
+            stadium: None,
             network: NetworkManager::new(),
             local_input: 0,
-            extrapolation_ms: 50.0, // 50ms de extrapolação padrão
+            extrapolation_ms: 50.0,
             accumulated_time: 0.0,
             offline_mode: true,
+        }
+    }
+    
+    /// Carrega um estádio a partir de JSON
+    /// 
+    /// Esta função faz o "baking" das formas complexas em primitivas de física
+    /// (segmentos e círculos) no momento do carregamento.
+    #[wasm_bindgen]
+    pub fn load_stadium(&mut self, json_str: &str) -> Result<(), JsValue> {
+        let stadium = Stadium::from_json(json_str)
+            .map_err(|e| JsValue::from_str(&e))?;
+        
+        let baked = stadium.bake();
+        
+        log::info!("Stadium '{}' loaded: {}x{}", baked.name, baked.width, baked.height);
+        log::info!("Physics colliders: {} segments, {} circles", 
+            baked.physics_colliders.segments.len(),
+            baked.physics_colliders.circles.len()
+        );
+        
+        // Atualiza configurações
+        self.player_config = baked.player_config;
+        self.ball_config = baked.ball_config;
+        self.walls = baked.physics_colliders.clone();
+        
+        // Recria estado do jogo com novas configurações
+        self.game_state = GameState::new(
+            1, // Offline = 1 jogador
+            &self.player_config,
+            &self.ball_config,
+            baked.width,
+            baked.height,
+        );
+        
+        self.stadium = Some(baked);
+        
+        Ok(())
+    }
+    
+    /// Retorna as formas visuais do estádio como JSON
+    /// (para o JavaScript renderizar usando a API nativa do Canvas)
+    #[wasm_bindgen]
+    pub fn get_stadium_visuals(&self) -> JsValue {
+        if let Some(stadium) = &self.stadium {
+            serde_wasm_bindgen::to_value(&StadiumVisuals {
+                name: stadium.name.clone(),
+                width: stadium.width,
+                height: stadium.height,
+                goal_width: stadium.goal_width,
+                goal_height: stadium.goal_height,
+                bg_color: stadium.bg_color.clone(),
+                ball_color: rgba_to_hex(&stadium.ball_config.color),
+                shapes: stadium.render_shapes.clone(),
+            }).unwrap_or(JsValue::NULL)
+        } else {
+            // Retorna valores padrão
+            serde_wasm_bindgen::to_value(&StadiumVisuals {
+                name: "Default".to_string(),
+                width: 840.0,
+                height: 400.0,
+                goal_width: 10.0,
+                goal_height: 140.0,
+                bg_color: "#2d5a27".to_string(),
+                ball_color: "#ffffff".to_string(),
+                shapes: Vec::new(),
+            }).unwrap_or(JsValue::NULL)
         }
     }
 
@@ -135,7 +218,13 @@ impl RustballGame {
     fn tick_offline(&mut self) {
         let mut frame_input = FrameInput::new();
         frame_input.set_input(0, PlayerInput::new(self.local_input));
-        advance_frame(&mut self.game_state, &frame_input, &self.walls);
+        advance_frame(
+            &mut self.game_state,
+            &frame_input,
+            &self.walls,
+            &self.player_config,
+            &self.ball_config,
+        );
     }
 
     /// Tick online: avança um frame via GGRS (rollback netcode)
@@ -177,12 +266,19 @@ impl RustballGame {
                 future_input.set_input(0, PlayerInput::new(self.local_input));
             }
             
-            simulate_future(state, &future_input, &self.walls, frames_ahead)
+            simulate_future(
+                state,
+                &future_input,
+                &self.walls,
+                &self.player_config,
+                &self.ball_config,
+                frames_ahead,
+            )
         } else {
             state.clone()
         };
         
-        RenderState::from_game_state(&display_state)
+        RenderState::from_game_state(&display_state, &self.player_config)
     }
 
     /// Retorna o tick atual
@@ -206,32 +302,44 @@ impl RustballGame {
         format!("{}-{}", state.score.red, state.score.blue)
     }
 
-    /// Constantes do campo para o renderer
+    /// Constantes do campo para o renderer (dinâmicas via stadium)
     #[wasm_bindgen]
     pub fn field_width(&self) -> f32 {
-        FIELD_WIDTH
+        self.walls.field_width
     }
 
     #[wasm_bindgen]
     pub fn field_height(&self) -> f32 {
-        FIELD_HEIGHT
+        self.walls.field_height
     }
 
     #[wasm_bindgen]
     pub fn goal_width(&self) -> f32 {
-        GOAL_WIDTH
+        self.walls.goal_width
     }
 
     #[wasm_bindgen]
     pub fn goal_height(&self) -> f32 {
-        GOAL_HEIGHT
+        self.walls.goal_height
+    }
+    
+    /// Retorna o raio de chute configurado
+    #[wasm_bindgen]
+    pub fn kick_radius(&self) -> f32 {
+        self.player_config.kick_radius
     }
 
     /// Reseta o jogo
     #[wasm_bindgen]
     pub fn reset(&mut self) {
         if self.offline_mode {
-            self.game_state = GameState::new(1); // 1 jogador no offline
+            self.game_state = GameState::new(
+                1, // 1 jogador no offline
+                &self.player_config,
+                &self.ball_config,
+                self.walls.field_width,
+                self.walls.field_height,
+            );
         }
     }
 }
@@ -240,6 +348,27 @@ impl Default for RustballGame {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Dados visuais do estádio para o JavaScript
+#[derive(serde::Serialize)]
+struct StadiumVisuals {
+    name: String,
+    width: f32,
+    height: f32,
+    goal_width: f32,
+    goal_height: f32,
+    bg_color: String,
+    ball_color: String,
+    shapes: Vec<RenderShape>,
+}
+
+/// Converte RGBA normalizado para hex string
+fn rgba_to_hex(rgba: &[f32; 4]) -> String {
+    let r = (rgba[0] * 255.0) as u8;
+    let g = (rgba[1] * 255.0) as u8;
+    let b = (rgba[2] * 255.0) as u8;
+    format!("#{:02x}{:02x}{:02x}", r, g, b)
 }
 
 /// Estado para renderização (exportado para JS)
@@ -268,11 +397,14 @@ pub struct RenderState {
     
     /// Tick atual
     tick: u32,
+    
+    /// Raio de chute configurado
+    kick_radius: f32,
 }
 
 impl RenderState {
     /// Cria um RenderState a partir do GameState (uso interno)
-    pub fn from_game_state(state: &GameState) -> Self {
+    pub fn from_game_state(state: &GameState, player_config: &PlayerConfig) -> Self {
         let mut player_positions = Vec::with_capacity(state.players.len() * 2);
         let mut player_radii = Vec::with_capacity(state.players.len());
         let mut player_teams = Vec::with_capacity(state.players.len());
@@ -297,6 +429,7 @@ impl RenderState {
             score_red: state.score.red,
             score_blue: state.score.blue,
             tick: state.tick,
+            kick_radius: player_config.kick_radius,
         }
     }
 }
@@ -324,7 +457,7 @@ impl RenderState {
     /// Raio do jogador i
     #[wasm_bindgen]
     pub fn player_radius(&self, i: usize) -> f32 {
-        self.player_radii.get(i).copied().unwrap_or(PLAYER_RADIUS)
+        self.player_radii.get(i).copied().unwrap_or(15.0)
     }
 
     /// Time do jogador i (0 = red, 1 = blue)
@@ -374,6 +507,12 @@ impl RenderState {
     pub fn tick(&self) -> u32 {
         self.tick
     }
+    
+    /// Raio de chute configurado
+    #[wasm_bindgen]
+    pub fn kick_radius(&self) -> f32 {
+        self.kick_radius
+    }
 }
 
 /// Constantes de input exportadas para JS
@@ -400,12 +539,6 @@ pub fn input_right() -> u8 {
 #[wasm_bindgen]
 pub fn input_kick() -> u8 {
     PlayerInput::KICK
-}
-
-/// Raio de chute (para renderização do círculo visual)
-#[wasm_bindgen]
-pub fn kick_radius() -> f32 {
-    PLAYER_KICK_RADIUS
 }
 
 /// Inicializa o módulo WASM

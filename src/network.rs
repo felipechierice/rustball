@@ -6,7 +6,7 @@
 //! - Integração do socket com a sessão GGRS
 
 use crate::game_state::{advance_frame, FrameInput, GameState};
-use crate::physics::{FieldWalls, PlayerInput};
+use crate::physics::{BallConfig, FieldWalls, PlayerConfig, PlayerInput};
 
 use std::collections::HashMap;
 
@@ -79,6 +79,16 @@ pub struct NetworkManager {
     
     /// Se somos o "host" (player 0)
     is_host: bool,
+    
+    /// Configuração do jogador
+    player_config: PlayerConfig,
+    
+    /// Configuração da bola
+    ball_config: BallConfig,
+    
+    /// Dimensões do campo
+    field_width: f32,
+    field_height: f32,
 }
 
 impl Default for NetworkManager {
@@ -89,6 +99,11 @@ impl Default for NetworkManager {
 
 impl NetworkManager {
     pub fn new() -> Self {
+        let player_config = PlayerConfig::default();
+        let ball_config = BallConfig::default();
+        let field_width = 840.0;
+        let field_height = 400.0;
+        
         Self {
             socket: None,
             session: None,
@@ -101,6 +116,10 @@ impl NetworkManager {
             error_message: None,
             num_players: 2,
             is_host: false,
+            player_config,
+            ball_config,
+            field_width,
+            field_height,
         }
     }
 
@@ -227,7 +246,13 @@ impl NetworkManager {
         let session = builder.start_p2p_session(socket)?;
 
         self.session = Some(session);
-        self.game_state = GameState::new(self.num_players);
+        self.game_state = GameState::new(
+            self.num_players,
+            &self.player_config,
+            &self.ball_config,
+            self.field_width,
+            self.field_height,
+        );
 
         Ok(())
     }
@@ -275,7 +300,13 @@ impl NetworkManager {
                             }
                             // Salva os últimos inputs para extrapolação visual
                             self.last_inputs = frame_input;
-                            advance_frame(&mut self.game_state, &frame_input, &self.walls);
+                            advance_frame(
+                                &mut self.game_state,
+                                &frame_input,
+                                &self.walls,
+                                &self.player_config,
+                                &self.ball_config,
+                            );
                         }
                     }
                 }
