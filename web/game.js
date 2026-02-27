@@ -36,6 +36,11 @@ let currentState = null;
 // Room ID atual (para multiplayer)
 let currentRoomId = null;
 
+// Feedback visual de chute (renderização apenas, não afeta física)
+let kickPressTimestamp = 0;
+const KICK_INDICATOR_MIN_DURATION = 100; // ms - tempo mínimo que o círculo de chute aparece
+let wasKickPressed = false; // para detectar borda de subida do input de chute
+
 // Constantes de input (serão definidas pelo WASM)
 let INPUT_UP = 1;
 let INPUT_DOWN = 2;
@@ -125,6 +130,18 @@ function createGame() {
     if (wasm && wasm.RustballGame) {
         game = new wasm.RustballGame();
         game.set_offline_mode(true);
+        
+        // Aplica configurações salvas
+        const savedExtrapolation = localStorage.getItem('rustball_extrapolation');
+        if (savedExtrapolation !== null && game.set_extrapolation) {
+            game.set_extrapolation(parseInt(savedExtrapolation));
+        }
+        
+        const savedInputDelay = localStorage.getItem('rustball_input_delay');
+        if (savedInputDelay !== null && game.set_input_delay) {
+            game.set_input_delay(parseInt(savedInputDelay));
+        }
+        
         console.log('Game instance created');
     } else {
         // Modo demo sem WASM
@@ -284,6 +301,10 @@ function setupInput() {
         }
         
         if (keyMap[e.code]) {
+            // Detecta borda de subida da tecla de chute para feedback visual
+            if ((keyMap[e.code] & INPUT_KICK) && !(inputState & INPUT_KICK)) {
+                kickPressTimestamp = performance.now();
+            }
             inputState |= keyMap[e.code];
             e.preventDefault();
         }
@@ -461,6 +482,141 @@ function setupUI() {
             }
         }
     }, 500);
+
+    // ==========================================
+    // Tab System
+    // ==========================================
+    document.querySelectorAll('.modal-tab').forEach(tab => {
+        tab.addEventListener('click', () => {
+            // Remove active de todas as abas
+            document.querySelectorAll('.modal-tab').forEach(t => t.classList.remove('active'));
+            document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+            
+            // Ativa a aba clicada
+            tab.classList.add('active');
+            const tabId = tab.dataset.tab;
+            document.getElementById(`tab-${tabId}`).classList.add('active');
+        });
+    });
+
+    // ==========================================
+    // Settings Handlers
+    // ==========================================
+    
+    // Extrapolation slider e input
+    const extrapolationSlider = document.getElementById('setting-extrapolation');
+    const extrapolationValue = document.getElementById('extrapolation-value');
+    
+    extrapolationSlider.addEventListener('input', (e) => {
+        const value = parseInt(e.target.value);
+        extrapolationValue.value = value;
+        localStorage.setItem('rustball_extrapolation', value);
+        if (game && game.set_extrapolation) {
+            game.set_extrapolation(value);
+        }
+    });
+    
+    extrapolationValue.addEventListener('input', (e) => {
+        let value = parseInt(e.target.value) || 0;
+        value = Math.max(0, Math.min(500, value));
+        extrapolationSlider.value = value;
+        localStorage.setItem('rustball_extrapolation', value);
+        if (game && game.set_extrapolation) {
+            game.set_extrapolation(value);
+        }
+    });
+
+    // Input delay (handicap) slider e input
+    const handicapSlider = document.getElementById('setting-handicap');
+    const handicapValue = document.getElementById('handicap-value');
+    
+    handicapSlider.addEventListener('input', (e) => {
+        const value = parseInt(e.target.value);
+        handicapValue.value = value;
+        localStorage.setItem('rustball_input_delay', value);
+        if (game && game.set_input_delay) {
+            game.set_input_delay(value);
+        }
+    });
+    
+    handicapValue.addEventListener('input', (e) => {
+        let value = parseInt(e.target.value) || 0;
+        value = Math.max(0, Math.min(10, value));
+        handicapSlider.value = value;
+        localStorage.setItem('rustball_input_delay', value);
+        if (game && game.set_input_delay) {
+            game.set_input_delay(value);
+        }
+    });
+
+    // Kick strength slider (armazenado localmente, aplicado em multiplier)
+    const kickStrengthSlider = document.getElementById('setting-kick-strength');
+    const kickStrengthValue = document.getElementById('kick-strength-value');
+    
+    kickStrengthSlider.addEventListener('input', (e) => {
+        const value = parseFloat(e.target.value);
+        kickStrengthValue.textContent = `${value.toFixed(1)}x`;
+        // Nota: Isso seria aplicado como multiplier se tivéssemos a função WASM
+        localStorage.setItem('rustball_kick_strength', value);
+    });
+
+    // Player speed slider
+    const playerSpeedSlider = document.getElementById('setting-player-speed');
+    const playerSpeedValue = document.getElementById('player-speed-value');
+    
+    playerSpeedSlider.addEventListener('input', (e) => {
+        const value = parseFloat(e.target.value);
+        playerSpeedValue.textContent = `${value.toFixed(1)}x`;
+        localStorage.setItem('rustball_player_speed', value);
+    });
+
+    // Debug info toggle
+    const debugInfoToggle = document.getElementById('setting-debug-info');
+    const debugInfoDiv = document.getElementById('debug-info');
+    
+    debugInfoToggle.addEventListener('change', (e) => {
+        debugInfoDiv.style.display = e.target.checked ? 'block' : 'none';
+        localStorage.setItem('rustball_show_debug', e.target.checked);
+    });
+
+    // Load saved settings from localStorage
+    const savedExtrapolation = localStorage.getItem('rustball_extrapolation');
+    if (savedExtrapolation !== null) {
+        extrapolationSlider.value = savedExtrapolation;
+        extrapolationValue.value = savedExtrapolation;
+        if (game && game.set_extrapolation) {
+            game.set_extrapolation(parseInt(savedExtrapolation));
+        }
+    }
+
+    const savedKickStrength = localStorage.getItem('rustball_kick_strength');
+    if (savedKickStrength !== null) {
+        kickStrengthSlider.value = savedKickStrength;
+        kickStrengthValue.textContent = `${parseFloat(savedKickStrength).toFixed(1)}x`;
+    }
+
+    const savedInputDelay = localStorage.getItem('rustball_input_delay');
+    if (savedInputDelay !== null) {
+        const delayValue = parseInt(savedInputDelay);
+        handicapSlider.value = delayValue;
+        handicapValue.value = delayValue;
+        if (game && game.set_input_delay) {
+            game.set_input_delay(delayValue);
+        }
+    }
+
+    const savedPlayerSpeed = localStorage.getItem('rustball_player_speed');
+    if (savedPlayerSpeed !== null) {
+        playerSpeedSlider.value = savedPlayerSpeed;
+        playerSpeedValue.textContent = `${parseFloat(savedPlayerSpeed).toFixed(1)}x`;
+    }
+
+    const savedShowDebug = localStorage.getItem('rustball_show_debug');
+    if (savedShowDebug !== null) {
+        const showDebug = savedShowDebug === 'true';
+        debugInfoToggle.checked = showDebug;
+        debugInfoDiv.style.display = showDebug ? 'block' : 'none';
+    }
 }
 
 /**
@@ -861,6 +1017,10 @@ function gameLoop(timestamp) {
         drawField(fieldWidth, fieldHeight, goalWidth, goalHeight);
 
         // Desenha jogadores com interpolação
+        // Calcula se deve mostrar o indicador de chute baseado no tempo mínimo (feedback visual)
+        const timeSinceKickPress = timestamp - kickPressTimestamp;
+        const showKickIndicatorOverride = (inputState & INPUT_KICK) && timeSinceKickPress < KICK_INDICATOR_MIN_DURATION;
+        
         for (let i = 0; i < currentState.players.length; i++) {
             const current = currentState.players[i];
             const previous = (previousState && previousState.players && previousState.players[i]) 
@@ -871,12 +1031,16 @@ function gameLoop(timestamp) {
             const renderX = lerp(previous.x, current.x, alpha);
             const renderY = lerp(previous.y, current.y, alpha);
             
+            // Para o jogador local (índice 0), aplica o override do indicador de chute
+            // Isso garante feedback visual mínimo mesmo quando o chute é instantâneo
+            const shouldShowKick = current.holding_kick || (i === 0 && showKickIndicatorOverride);
+            
             drawPlayer(
                 renderX,
                 renderY,
                 current.radius,
                 current.team,
-                current.holding_kick,
+                shouldShowKick,
                 kickRadius
             );
         }

@@ -48,6 +48,9 @@ pub struct RustballGame {
     
     /// Modo offline (single player ou debug)
     offline_mode: bool,
+    
+    /// Input delay: frames de atraso artificial no input local (handicap)
+    input_delay_frames: u8,
 }
 
 #[wasm_bindgen]
@@ -79,6 +82,7 @@ impl RustballGame {
             extrapolation_ms: 50.0,
             accumulated_time: 0.0,
             offline_mode: true,
+            input_delay_frames: 0,
         }
     }
     
@@ -111,6 +115,14 @@ impl RustballGame {
             &self.ball_config,
             baked.width,
             baked.height,
+        );
+        
+        // IMPORTANTE: Atualiza também o NetworkManager para que o modo online
+        // use as mesmas paredes/configurações do stadium carregado
+        self.network.update_game_config(
+            baked.physics_colliders.clone(),
+            baked.player_config,
+            baked.ball_config,
         );
         
         self.stadium = Some(baked);
@@ -186,7 +198,13 @@ impl RustballGame {
     /// Define a extrapolação visual em ms
     #[wasm_bindgen]
     pub fn set_extrapolation(&mut self, ms: f32) {
-        self.extrapolation_ms = ms.max(0.0).min(200.0);
+        self.extrapolation_ms = ms.max(0.0).min(500.0);
+    }
+
+    /// Define o input delay (frames de atraso no input local)
+    #[wasm_bindgen]
+    pub fn set_input_delay(&mut self, frames: u8) {
+        self.input_delay_frames = frames.min(20);
     }
 
     /// Atualiza o jogo (chamado a cada frame do requestAnimationFrame)

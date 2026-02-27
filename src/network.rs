@@ -376,6 +376,29 @@ impl NetworkManager {
         self.peer_handles.clear();
         self.error_message = None;
     }
+    
+    /// Atualiza as configurações do jogo (chamado quando um stadium é carregado)
+    pub fn update_game_config(
+        &mut self,
+        walls: FieldWalls,
+        player_config: PlayerConfig,
+        ball_config: BallConfig,
+    ) {
+        self.walls = walls;
+        self.player_config = player_config;
+        self.ball_config = ball_config;
+        self.field_width = self.walls.field_width;
+        self.field_height = self.walls.field_height;
+        
+        // Recria o estado do jogo com as novas configurações
+        self.game_state = GameState::new(
+            self.num_players,
+            &self.player_config,
+            &self.ball_config,
+            self.field_width,
+            self.field_height,
+        );
+    }
 }
 
 /// Handshake inicial entre peers

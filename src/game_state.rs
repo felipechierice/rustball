@@ -288,21 +288,31 @@ pub fn advance_frame(
     // - Iteração 1: resolve parede A, empurra para dentro de parede B
     // - Iteração 2: resolve parede B, corrige a posição
     // - Iteração 3+: converge para posição estável
+    //
+    // IMPORTANTE: Resolve apenas a PENETRAÇÃO MAIS PROFUNDA por iteração para
+    // evitar múltiplas resoluções simultâneas que causam não-determinismo no multiplayer.
+    //
+    // Threshold mínimo para considerar uma colisão (evita micro-colisões de arredondamento)
+    const MIN_PENETRATION_THRESHOLD: f32 = 0.001;
+    
     for _ in 0..COLLISION_ITERATIONS {
         // Colisões jogador-segmentos
         for player in state.players.iter_mut() {
+            let mut deepest_penetration = 0.0_f32;
+            let mut deepest_normal = Vec2::ZERO;
+            let mut deepest_bounciness = 0.5;
+            
+            // Encontra a colisão mais profunda
             for segment in &walls.segments {
                 if let Some((penetration, normal)) = CollisionSystem::circle_segment_filtered(
                     player.pos, player.radius, player.c_group, player.c_mask,
                     segment,
                 ) {
-                    CollisionSystem::resolve_wall_collision(
-                        &mut player.pos,
-                        &mut player.vel,
-                        penetration,
-                        normal,
-                        segment.bounciness,
-                    );
+                    if penetration > deepest_penetration {
+                        deepest_penetration = penetration;
+                        deepest_normal = normal;
+                        deepest_bounciness = segment.bounciness;
+                    }
                 }
             }
             
@@ -312,45 +322,68 @@ pub fn advance_frame(
                     player.pos, player.radius, player.c_group, player.c_mask,
                     circle,
                 ) {
-                    CollisionSystem::resolve_wall_collision(
-                        &mut player.pos,
-                        &mut player.vel,
-                        penetration,
-                        normal,
-                        circle.bounciness,
-                    );
+                    if penetration > deepest_penetration {
+                        deepest_penetration = penetration;
+                        deepest_normal = normal;
+                        deepest_bounciness = circle.bounciness;
+                    }
                 }
             }
-        }
-        
-        // Colisões bola-segmentos
-        for segment in &walls.segments {
-            if let Some((penetration, normal)) = CollisionSystem::circle_segment_filtered(
-                state.ball.pos, state.ball.radius, state.ball.c_group, state.ball.c_mask,
-                segment,
-            ) {
+            
+            // Resolve apenas se houver colisão significativa
+            if deepest_penetration > MIN_PENETRATION_THRESHOLD {
                 CollisionSystem::resolve_wall_collision(
-                    &mut state.ball.pos,
-                    &mut state.ball.vel,
-                    penetration,
-                    normal,
-                    segment.bounciness,
+                    &mut player.pos,
+                    &mut player.vel,
+                    deepest_penetration,
+                    deepest_normal,
+                    deepest_bounciness,
                 );
             }
         }
         
-        // Colisões bola-círculos estáticos
-        for circle in &walls.circles {
-            if let Some((penetration, normal)) = CollisionSystem::circle_collider_filtered(
-                state.ball.pos, state.ball.radius, state.ball.c_group, state.ball.c_mask,
-                circle,
-            ) {
+        // Colisões bola-segmentos e círculos (mesma lógica)
+        {
+            let mut deepest_penetration = 0.0_f32;
+            let mut deepest_normal = Vec2::ZERO;
+            let mut deepest_bounciness = 0.5;
+            
+            // Verifica segmentos
+            for segment in &walls.segments {
+                if let Some((penetration, normal)) = CollisionSystem::circle_segment_filtered(
+                    state.ball.pos, state.ball.radius, state.ball.c_group, state.ball.c_mask,
+                    segment,
+                ) {
+                    if penetration > deepest_penetration {
+                        deepest_penetration = penetration;
+                        deepest_normal = normal;
+                        deepest_bounciness = segment.bounciness;
+                    }
+                }
+            }
+            
+            // Verifica círculos estáticos
+            for circle in &walls.circles {
+                if let Some((penetration, normal)) = CollisionSystem::circle_collider_filtered(
+                    state.ball.pos, state.ball.radius, state.ball.c_group, state.ball.c_mask,
+                    circle,
+                ) {
+                    if penetration > deepest_penetration {
+                        deepest_penetration = penetration;
+                        deepest_normal = normal;
+                        deepest_bounciness = circle.bounciness;
+                    }
+                }
+            }
+            
+            // Resolve apenas se houver colisão significativa
+            if deepest_penetration > MIN_PENETRATION_THRESHOLD {
                 CollisionSystem::resolve_wall_collision(
                     &mut state.ball.pos,
                     &mut state.ball.vel,
-                    penetration,
-                    normal,
-                    circle.bounciness,
+                    deepest_penetration,
+                    deepest_normal,
+                    deepest_bounciness,
                 );
             }
         }

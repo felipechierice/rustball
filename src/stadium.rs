@@ -408,9 +408,38 @@ impl Stadium {
                     ) {
                         let rx = radius.first().copied().unwrap_or(50.0);
                         let ry = radius.get(1).copied().unwrap_or(rx);
-                        self.bake_arc(
-                            pos, rx, ry, start, end, seg_count, &physics, &mut segments,
-                        );
+                        
+                        // OTIMIZAÇÃO: Se o arco é perfeitamente circular (rx == ry),
+                        // usa CircleCollider ao invés de decompor em segmentos.
+                        // Isso é muito mais eficiente e resolve problemas de múltiplas
+                        // colisões simultâneas em arcos adjacentes.
+                        const EPSILON: f32 = 0.001;
+                        if (rx - ry).abs() < EPSILON {
+                            // Arco circular perfeito
+                            // Verifica se é um arco completo (360 graus) ou parcial
+                            let angle_span = (end - start).abs();
+                            if (angle_span - 360.0).abs() < EPSILON || (angle_span - 0.0).abs() < EPSILON {
+                                // Círculo completo - usa CircleCollider
+                                circles.push(CircleCollider::with_collision(
+                                    Vec2::new(pos[0], pos[1]),
+                                    rx,
+                                    physics.c_group,
+                                    physics.c_mask,
+                                    physics.bounciness,
+                                ));
+                            } else {
+                                // Arco parcial circular - ainda precisa usar segmentos
+                                // (pois não temos primitiva de "arco circular estático")
+                                self.bake_arc(
+                                    pos, rx, ry, start, end, seg_count, &physics, &mut segments,
+                                );
+                            }
+                        } else {
+                            // Arco elíptico - decompõe em segmentos
+                            self.bake_arc(
+                                pos, rx, ry, start, end, seg_count, &physics, &mut segments,
+                            );
+                        }
                     }
                 }
                 ShapeType::Ellipse => {
@@ -419,10 +448,24 @@ impl Stadium {
                     {
                         let rx = radius.first().copied().unwrap_or(50.0);
                         let ry = radius.get(1).copied().unwrap_or(rx);
-                        // Elipse completa = arco de 0 a 360
-                        self.bake_arc(
-                            pos, rx, ry, 0.0, 360.0, seg_count, &physics, &mut segments,
-                        );
+                        
+                        // OTIMIZAÇÃO: Se é um círculo perfeito (rx == ry),
+                        // usa CircleCollider ao invés de segmentos
+                        const EPSILON: f32 = 0.001;
+                        if (rx - ry).abs() < EPSILON {
+                            circles.push(CircleCollider::with_collision(
+                                Vec2::new(pos[0], pos[1]),
+                                rx,
+                                physics.c_group,
+                                physics.c_mask,
+                                physics.bounciness,
+                            ));
+                        } else {
+                            // Elipse verdadeira - decompõe em segmentos
+                            self.bake_arc(
+                                pos, rx, ry, 0.0, 360.0, seg_count, &physics, &mut segments,
+                            );
+                        }
                     }
                 }
             }

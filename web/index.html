@@ -324,6 +324,160 @@
         .hidden {
             display: none !important;
         }
+
+        /* Tab System */
+        .modal-tabs {
+            display: flex;
+            gap: 0;
+            margin-bottom: 20px;
+            border-radius: 8px;
+            overflow: hidden;
+            background: #333;
+        }
+
+        .modal-tab {
+            flex: 1;
+            padding: 12px 20px;
+            background: #333;
+            color: #888;
+            border: none;
+            cursor: pointer;
+            font-size: 14px;
+            font-weight: 500;
+            transition: all 0.2s;
+        }
+
+        .modal-tab:hover {
+            background: #444;
+            color: #fff;
+        }
+
+        .modal-tab.active {
+            background: #00d9ff;
+            color: #1a1a2e;
+        }
+
+        .tab-content {
+            display: none;
+        }
+
+        .tab-content.active {
+            display: block;
+        }
+
+        /* Settings Controls */
+        .setting-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 12px 0;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+        }
+
+        .setting-row:last-child {
+            border-bottom: none;
+        }
+
+        .setting-label {
+            color: #ccc;
+            font-size: 14px;
+        }
+
+        .setting-label small {
+            display: block;
+            color: #666;
+            font-size: 11px;
+            margin-top: 2px;
+        }
+
+        .setting-control {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .setting-control input[type="range"] {
+            width: 120px;
+            height: 6px;
+            -webkit-appearance: none;
+            appearance: none;
+            background: #333;
+            border-radius: 3px;
+            outline: none;
+        }
+
+        .setting-control input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 16px;
+            height: 16px;
+            background: #00d9ff;
+            border-radius: 50%;
+            cursor: pointer;
+        }
+
+        .setting-control input[type="range"]::-moz-range-thumb {
+            width: 16px;
+            height: 16px;
+            background: #00d9ff;
+            border-radius: 50%;
+            cursor: pointer;
+            border: none;
+        }
+
+        .setting-value {
+            min-width: 50px;
+            text-align: right;
+            color: #00d9ff;
+            font-family: monospace;
+            font-size: 14px;
+        }
+
+        .setting-value-input {
+            min-width: 60px;
+            width: 70px;
+            text-align: center;
+            color: #00d9ff;
+            background: #333;
+            border: 1px solid #444;
+            border-radius: 5px;
+            padding: 5px 8px;
+            font-family: monospace;
+            font-size: 14px;
+        }
+
+        .setting-value-input:focus {
+            outline: none;
+            border-color: #00d9ff;
+            background: #3a3a3a;
+        }
+
+        .setting-value-input::-webkit-inner-spin-button,
+        .setting-value-input::-webkit-outer-spin-button {
+            opacity: 1;
+        }
+
+        .setting-control select {
+            padding: 8px 12px;
+            background: #333;
+            color: #fff;
+            border: 1px solid #444;
+            border-radius: 5px;
+            font-size: 14px;
+            cursor: pointer;
+        }
+
+        .setting-control select:focus {
+            outline: none;
+            border-color: #00d9ff;
+        }
+
+        .setting-checkbox {
+            width: 20px;
+            height: 20px;
+            accent-color: #00d9ff;
+            cursor: pointer;
+        }
     </style>
 </head>
 <body>
@@ -345,9 +499,18 @@
     <div id="modal-overlay">
         <div id="multiplayer-panel">
             <div class="modal-header">
-                <h2>🎮 Menu Multiplayer</h2>
+                <h2>🎮 Menu</h2>
                 <button class="btn-close-modal" id="btn-close-modal">×</button>
             </div>
+
+            <!-- Tab Navigation -->
+            <div class="modal-tabs">
+                <button class="modal-tab active" data-tab="multiplayer">🌐 Multiplayer</button>
+                <button class="modal-tab" data-tab="settings">⚙️ Configurações</button>
+            </div>
+
+            <!-- Multiplayer Tab Content -->
+            <div class="tab-content active" id="tab-multiplayer">
             
             <!-- Seção de controles gerais -->
             <div class="mp-section">
@@ -381,6 +544,71 @@
             <!-- Status de conexão -->
             <div id="connection-status" class="status-disconnected">🔴 Offline Mode</div>
             <button class="btn-danger hidden" id="btn-disconnect">❌ Desconectar</button>
+            </div>
+
+            <!-- Settings Tab Content -->
+            <div class="tab-content" id="tab-settings">
+                <div class="mp-section">
+                    <h3>🎯 Renderização</h3>
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            Extrapolação Visual
+                            <small>Suaviza movimento em conexões lentas</small>
+                        </div>
+                        <div class="setting-control">
+                            <input type="range" id="setting-extrapolation" min="0" max="500" value="50">
+                            <input type="number" class="setting-value-input" id="extrapolation-value" min="0" max="500" value="50">
+                        </div>
+                    </div>
+                </div>
+
+                <div class="mp-section">
+                    <h3>⚡ Gameplay</h3>
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            Input Delay (Handicap)
+                            <small>Frames de atraso no input local (balanceamento)</small>
+                        </div>
+                        <div class="setting-control">
+                            <input type="range" id="setting-handicap" min="0" max="10" step="1" value="0">
+                            <input type="number" class="setting-value-input" id="handicap-value" min="0" max="10" value="0">
+                        </div>
+                    </div>
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            Força do Chute
+                            <small>Potência do kick (multiplier)</small>
+                        </div>
+                        <div class="setting-control">
+                            <input type="range" id="setting-kick-strength" min="0.5" max="2" step="0.1" value="1">
+                            <span class="setting-value" id="kick-strength-value">1.0x</span>
+                        </div>
+                    </div>
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            Velocidade do Jogador
+                            <small>Velocidade máxima (multiplier)</small>
+                        </div>
+                        <div class="setting-control">
+                            <input type="range" id="setting-player-speed" min="0.5" max="2" step="0.1" value="1">
+                            <span class="setting-value" id="player-speed-value">1.0x</span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="mp-section">
+                    <h3>🖥️ Interface</h3>
+                    <div class="setting-row">
+                        <div class="setting-label">
+                            Mostrar Debug Info
+                            <small>Tick, FPS e input no canto</small>
+                        </div>
+                        <div class="setting-control">
+                            <input type="checkbox" class="setting-checkbox" id="setting-debug-info" checked>
+                        </div>
+                    </div>
+                </div>
+            </div>
         </div>
     </div>
 
