@@ -29,7 +29,7 @@ pub mod constants {
     pub const PLAYER_MAX_SPEED: f32 = 5.0;
     pub const PLAYER_DAMPING: f32 = 0.96;
     pub const PLAYER_KICK_STRENGTH: f32 = 5.0;
-    pub const PLAYER_KICK_RADIUS: f32 = 25.0;
+    pub const PLAYER_KICK_RADIUS: f32 = 28.0; // Aumentado para garantir chute quando encostado (15 + 10 + margem)
     
     /// Propriedades da bola
     pub const BALL_RADIUS: f32 = 10.0;
@@ -106,7 +106,8 @@ pub struct Player {
     pub radius: f32,
     pub mass: f32,
     pub team: u8, // 0 = time vermelho, 1 = time azul
-    pub kick_cooldown: u8, // Frames restantes de cooldown do chute
+    pub is_holding_kick: bool, // Se está segurando a tecla de chute
+    pub kick_ready: bool, // Se o chute está "carregado" (pronto para disparar no contato)
 }
 
 impl Default for Player {
@@ -117,7 +118,8 @@ impl Default for Player {
             radius: PLAYER_RADIUS,
             mass: PLAYER_MASS,
             team: 0,
-            kick_cooldown: 0,
+            is_holding_kick: false,
+            kick_ready: false,
         }
     }
 }
@@ -130,7 +132,8 @@ impl Player {
             radius: PLAYER_RADIUS,
             mass: PLAYER_MASS,
             team,
-            kick_cooldown: 0,
+            is_holding_kick: false,
+            kick_ready: false,
         }
     }
 
@@ -147,20 +150,32 @@ impl Player {
         }
     }
 
+    /// Atualiza estado do chute baseado no input
+    pub fn update_kick_state(&mut self, input: PlayerInput) {
+        let is_pressing_kick = input.is_kicking();
+        
+        if is_pressing_kick && !self.is_holding_kick {
+            // Acabou de pressionar a tecla: carrega o chute
+            self.kick_ready = true;
+        }
+        
+        self.is_holding_kick = is_pressing_kick;
+        
+        // Se soltou a tecla, descarrega o chute
+        if !is_pressing_kick {
+            self.kick_ready = false;
+        }
+    }
+
     /// Atualiza posição e aplica damping
     pub fn update(&mut self) {
         self.pos += self.vel;
         self.vel *= PLAYER_DAMPING;
-        
-        // Reduz cooldown do chute
-        if self.kick_cooldown > 0 {
-            self.kick_cooldown -= 1;
-        }
     }
 
-    /// Verifica se pode chutar
+    /// Verifica se pode chutar (está segurando tecla e chute está carregado)
     pub fn can_kick(&self) -> bool {
-        self.kick_cooldown == 0
+        self.is_holding_kick && self.kick_ready
     }
 }
 
@@ -420,8 +435,14 @@ impl FieldWalls {
 }
 
 /// Aplica chute do jogador na bola
-pub fn apply_kick(player: &mut Player, ball: &mut Ball, input: PlayerInput) {
-    if !input.is_kicking() || !player.can_kick() {
+/// 
+/// Nova mecânica:
+/// - Jogador deve segurar tecla de chute para "carregar"
+/// - Quando a bola entra no raio de chute, o chute é executado
+/// - Após chutar, precisa soltar e pressionar novamente para chutar de novo
+pub fn apply_kick(player: &mut Player, ball: &mut Ball) {
+    // Só chuta se o chute estiver carregado (segurando tecla + não chutou ainda)
+    if !player.can_kick() {
         return;
     }
 
@@ -429,15 +450,15 @@ pub fn apply_kick(player: &mut Player, ball: &mut Ball, input: PlayerInput) {
     let kick_range = PLAYER_KICK_RADIUS;
     let kick_range_sq = kick_range * kick_range;
 
-    if dist_sq < kick_range_sq {
+    if dist_sq <= kick_range_sq && dist_sq > 0.0 {
         // Direção do chute: do jogador para a bola
         let kick_dir = (ball.pos - player.pos).normalize();
         
         // Aplica força do chute
         ball.vel += kick_dir * PLAYER_KICK_STRENGTH;
         
-        // Cooldown do chute (15 frames = 0.25 segundos)
-        player.kick_cooldown = 15;
+        // Descarrega o chute (precisa soltar e pressionar de novo)
+        player.kick_ready = false;
     }
 }
 

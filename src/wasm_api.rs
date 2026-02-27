@@ -55,7 +55,7 @@ impl RustballGame {
         log::info!("RustballGame initialized!");
         
         Self {
-            game_state: GameState::new(2),
+            game_state: GameState::new(1), // 1 jogador no modo offline
             walls: FieldWalls::new(),
             network: NetworkManager::new(),
             local_input: 0,
@@ -108,37 +108,38 @@ impl RustballGame {
 
     /// Atualiza o jogo (chamado a cada frame do requestAnimationFrame)
     /// 
+    /// Usa timestep fixo de 60Hz independente da taxa de refresh do monitor.
+    /// Isso garante que tanto o modo offline quanto o GGRS online avancem
+    /// na mesma frequência determinística.
+    /// 
     /// # Arguments
     /// * `delta_ms` - Tempo desde o último frame em milissegundos
     #[wasm_bindgen]
     pub fn update(&mut self, delta_ms: f32) {
-        if self.offline_mode {
-            // Modo offline: simula localmente
-            self.update_offline(delta_ms);
-        } else {
-            // Modo online: usa GGRS
-            self.update_online();
-        }
-    }
-
-    /// Atualização em modo offline (timestep fixo)
-    fn update_offline(&mut self, delta_ms: f32) {
-        const FIXED_DT_MS: f32 = 1000.0 / 60.0; // 16.666ms
+        const FIXED_DT_MS: f32 = 1000.0 / 60.0; // 16.666ms = 60Hz
         
         self.accumulated_time += delta_ms;
         
+        // Avança a simulação em passos fixos de 60Hz
         while self.accumulated_time >= FIXED_DT_MS {
-            let mut frame_input = FrameInput::new();
-            frame_input.set_input(0, PlayerInput::new(self.local_input));
-            
-            advance_frame(&mut self.game_state, &frame_input, &self.walls);
-            
+            if self.offline_mode {
+                self.tick_offline();
+            } else {
+                self.tick_online();
+            }
             self.accumulated_time -= FIXED_DT_MS;
         }
     }
 
-    /// Atualização em modo online (GGRS gerencia timing)
-    fn update_online(&mut self) {
+    /// Tick offline: avança um frame da simulação local
+    fn tick_offline(&mut self) {
+        let mut frame_input = FrameInput::new();
+        frame_input.set_input(0, PlayerInput::new(self.local_input));
+        advance_frame(&mut self.game_state, &frame_input, &self.walls);
+    }
+
+    /// Tick online: avança um frame via GGRS (rollback netcode)
+    fn tick_online(&mut self) {
         // Atualiza estado da rede
         let state = self.network.update();
         
@@ -230,7 +231,7 @@ impl RustballGame {
     #[wasm_bindgen]
     pub fn reset(&mut self) {
         if self.offline_mode {
-            self.game_state = GameState::new(2);
+            self.game_state = GameState::new(1); // 1 jogador no offline
         }
     }
 }
@@ -253,6 +254,9 @@ pub struct RenderState {
     /// Times dos jogadores (0 = red, 1 = blue)
     player_teams: Vec<u8>,
     
+    /// Estados de chute dos jogadores (se está segurando tecla de chute)
+    player_holding_kick: Vec<bool>,
+    
     /// Posição da bola
     ball_x: f32,
     ball_y: f32,
@@ -272,18 +276,21 @@ impl RenderState {
         let mut player_positions = Vec::with_capacity(state.players.len() * 2);
         let mut player_radii = Vec::with_capacity(state.players.len());
         let mut player_teams = Vec::with_capacity(state.players.len());
+        let mut player_holding_kick = Vec::with_capacity(state.players.len());
         
         for player in &state.players {
             player_positions.push(player.pos.x);
             player_positions.push(player.pos.y);
             player_radii.push(player.radius);
             player_teams.push(player.team);
+            player_holding_kick.push(player.is_holding_kick);
         }
         
         Self {
             player_positions,
             player_radii,
             player_teams,
+            player_holding_kick,
             ball_x: state.ball.pos.x,
             ball_y: state.ball.pos.y,
             ball_radius: state.ball.radius,
@@ -324,6 +331,12 @@ impl RenderState {
     #[wasm_bindgen]
     pub fn player_team(&self, i: usize) -> u8 {
         self.player_teams.get(i).copied().unwrap_or(0)
+    }
+
+    /// Verifica se o jogador i está segurando tecla de chute
+    #[wasm_bindgen]
+    pub fn player_holding_kick(&self, i: usize) -> bool {
+        self.player_holding_kick.get(i).copied().unwrap_or(false)
     }
 
     /// Posição X da bola
@@ -389,13 +402,19 @@ pub fn input_kick() -> u8 {
     PlayerInput::KICK
 }
 
+/// Raio de chute (para renderização do círculo visual)
+#[wasm_bindgen]
+pub fn kick_radius() -> f32 {
+    PLAYER_KICK_RADIUS
+}
+
 /// Inicializa o módulo WASM
 #[wasm_bindgen(start)]
 pub fn wasm_main() {
     #[cfg(feature = "console_error_panic_hook")]
     console_error_panic_hook::set_once();
     
-    let _ = console_log::init_with_level(log::Level::Info);
+    let _ = console_log::init_with_level(log::Level::Debug);
     
     log::info!("Rustball WASM module initialized!");
 }

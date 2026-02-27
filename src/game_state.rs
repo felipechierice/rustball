@@ -114,7 +114,8 @@ impl GameState {
         for (i, player) in self.players.iter_mut().enumerate() {
             player.pos = Self::initial_player_position(i, player.team);
             player.vel = Vec2::ZERO;
-            player.kick_cooldown = 0;
+            player.is_holding_kick = false;
+            player.kick_ready = false;
         }
         self.ball.reset();
         self.goal_scored = 0;
@@ -175,25 +176,30 @@ pub fn advance_frame(state: &mut GameState, inputs: &FrameInput, walls: &FieldWa
         return; // Não processa física durante cooldown
     }
     
-    // 1. Aplica inputs aos jogadores
+    // 1. Aplica inputs aos jogadores (movimento)
     for (i, player) in state.players.iter_mut().enumerate() {
         let input = inputs.get_input(i);
         player.apply_input(input);
     }
     
-    // 2. Aplica chutes
+    // 2. Atualiza estado do chute (segurando tecla / carregado)
     for (i, player) in state.players.iter_mut().enumerate() {
         let input = inputs.get_input(i);
-        apply_kick(player, &mut state.ball, input);
+        player.update_kick_state(input);
     }
     
-    // 3. Atualiza posições (integração de velocidade)
+    // 3. Aplica chutes (detecta proximidade com bola)
+    for player in state.players.iter_mut() {
+        apply_kick(player, &mut state.ball);
+    }
+    
+    // 4. Atualiza posições (integração de velocidade)
     for player in state.players.iter_mut() {
         player.update();
     }
     state.ball.update();
     
-    // 4. Resolve colisões jogador-jogador
+    // 5. Resolve colisões jogador-jogador
     let num_players = state.players.len();
     for i in 0..num_players {
         for j in (i + 1)..num_players {
@@ -220,7 +226,7 @@ pub fn advance_frame(state: &mut GameState, inputs: &FrameInput, walls: &FieldWa
         }
     }
     
-    // 5. Resolve colisões jogador-bola
+    // 6. Resolve colisões jogador-bola
     for player in state.players.iter_mut() {
         if let Some((penetration, normal)) = CollisionSystem::circle_circle(
             player.pos,
@@ -242,7 +248,7 @@ pub fn advance_frame(state: &mut GameState, inputs: &FrameInput, walls: &FieldWa
         }
     }
     
-    // 6. Resolve colisões com paredes
+    // 7. Resolve colisões com paredes
     for player in state.players.iter_mut() {
         for wall in &walls.walls {
             if let Some((penetration, normal)) =
@@ -259,7 +265,7 @@ pub fn advance_frame(state: &mut GameState, inputs: &FrameInput, walls: &FieldWa
         }
     }
     
-    // 7. Resolve colisões bola-paredes
+    // 8. Resolve colisões bola-paredes
     for wall in &walls.walls {
         if let Some((penetration, normal)) =
             CollisionSystem::circle_segment(state.ball.pos, state.ball.radius, wall)

@@ -30,6 +30,9 @@ let INPUT_LEFT = 4;
 let INPUT_RIGHT = 8;
 let INPUT_KICK = 16;
 
+// Raio de chute (será definido pelo WASM)
+let KICK_RADIUS = 25;
+
 // Cores
 const COLORS = {
     field: '#2d5a27',
@@ -42,6 +45,7 @@ const COLORS = {
     ballOutline: '#bdc3c7',
     goal: '#f1c40f',
     goalNet: 'rgba(255, 255, 255, 0.3)',
+    kickCircle: 'rgba(255, 255, 255, 0.7)',
 };
 
 /**
@@ -59,6 +63,9 @@ async function initWasm() {
         INPUT_LEFT = wasm.input_left();
         INPUT_RIGHT = wasm.input_right();
         INPUT_KICK = wasm.input_kick();
+        
+        // Obtém raio de chute
+        KICK_RADIUS = wasm.kick_radius();
         
         console.log('WASM module loaded successfully!');
         return true;
@@ -313,9 +320,18 @@ function drawField(fieldWidth, fieldHeight, goalWidth, goalHeight) {
 /**
  * Desenha um jogador
  */
-function drawPlayer(x, y, radius, team) {
+function drawPlayer(x, y, radius, team, holdingKick) {
     const color = team === 0 ? COLORS.playerRed : COLORS.playerBlue;
     const outline = team === 0 ? COLORS.playerRedOutline : COLORS.playerBlueOutline;
+
+    // Círculo de chute (quando está segurando a tecla)
+    if (holdingKick) {
+        ctx.strokeStyle = COLORS.kickCircle;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(x, y, KICK_RADIUS, 0, Math.PI * 2);
+        ctx.stroke();
+    }
 
     // Sombra
     ctx.fillStyle = 'rgba(0, 0, 0, 0.3)';
@@ -416,7 +432,8 @@ function gameLoop(timestamp) {
                 state.player_x(i),
                 state.player_y(i),
                 state.player_radius(i),
-                state.player_team(i)
+                state.player_team(i),
+                state.player_holding_kick(i)
             );
         }
 
