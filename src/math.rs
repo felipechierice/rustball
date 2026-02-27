@@ -133,15 +133,11 @@ impl Vec2 {
     }
 }
 
-// Fast inverse square root (Quake III algorithm adaptado)
-// Mais determinístico que 1.0 / sqrt() em algumas plataformas
+// Inverse square root usando IEEE 754 padrão
+// Garante determinismo cross-platform no WebAssembly
 #[inline]
 fn fast_inv_sqrt(x: f32) -> f32 {
-    let half_x = 0.5 * x;
-    let i = x.to_bits();
-    let i = 0x5f375a86 - (i >> 1);
-    let y = f32::from_bits(i);
-    y * (1.5 - half_x * y * y) // Uma iteração de Newton
+    1.0 / x.sqrt()
 }
 
 // Implementações de operadores

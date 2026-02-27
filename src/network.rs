@@ -68,6 +68,9 @@ pub struct NetworkManager {
     /// Paredes do campo
     walls: FieldWalls,
     
+    /// Últimos inputs conhecidos de todos os jogadores (para extrapolação)
+    last_inputs: FrameInput,
+    
     /// Canal para receber mensagens de erro
     error_message: Option<String>,
     
@@ -94,6 +97,7 @@ impl NetworkManager {
             peer_handles: HashMap::new(),
             game_state: GameState::default(),
             walls: FieldWalls::new(),
+            last_inputs: FrameInput::new(),
             error_message: None,
             num_players: 2,
             is_host: false,
@@ -269,6 +273,8 @@ impl NetworkManager {
                                     }
                                 }
                             }
+                            // Salva os últimos inputs para extrapolação visual
+                            self.last_inputs = frame_input;
                             advance_frame(&mut self.game_state, &frame_input, &self.walls);
                         }
                     }
@@ -294,6 +300,11 @@ impl NetworkManager {
     /// Retorna o estado atual do jogo
     pub fn game_state(&self) -> &GameState {
         &self.game_state
+    }
+
+    /// Retorna os últimos inputs conhecidos de todos os jogadores
+    pub fn last_inputs(&self) -> FrameInput {
+        self.last_inputs
     }
 
     /// Retorna o estado da conexão

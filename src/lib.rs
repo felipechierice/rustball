@@ -9,7 +9,6 @@
 pub mod math;
 pub mod physics;
 pub mod game_state;
-pub mod rollback;
 pub mod network;
 pub mod wasm_api;
 

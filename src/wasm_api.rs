@@ -165,9 +165,17 @@ impl RustballGame {
         let frames_ahead = (self.extrapolation_ms / 16.666).ceil() as u32;
         
         let display_state = if frames_ahead > 0 && !self.offline_mode {
-            // Simula frames no futuro usando o último input conhecido
-            let mut future_input = FrameInput::new();
-            future_input.set_input(0, PlayerInput::new(self.local_input));
+            // Pega o último input de todos os jogadores para manter a inércia na predição
+            let mut future_input = self.network.last_inputs();
+            
+            // Sobrescreve apenas o input do jogador local (que é tempo-real)
+            if let Some(local_handle) = self.network.local_player_handle() {
+                future_input.set_input(local_handle, PlayerInput::new(self.local_input));
+            } else {
+                // Fallback caso não tenha handle ainda (ex: Player 0)
+                future_input.set_input(0, PlayerInput::new(self.local_input));
+            }
+            
             simulate_future(state, &future_input, &self.walls, frames_ahead)
         } else {
             state.clone()
