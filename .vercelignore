@@ -1,0 +1,25 @@
+# Rust build artifacts (huge!)
+target/
+
+# Source code (não necessário para deploy)
+src/
+
+# Documentation
+docs/
+
+# Scripts
+scripts/
+build.sh
+dev.sh
+
+# Git
+.git/
+.gitignore
+
+# Aider
+.aider*
+
+# Misc
+*.md
+Cargo.toml
+Cargo.lock

@@ -12,13 +12,13 @@ crate-type = ["cdylib", "rlib"]
 default = ["console_error_panic_hook"]
 
 [dependencies]
-# WASM bindings
-wasm-bindgen = "0.2.92"
-wasm-bindgen-futures = "0.4.42"
-js-sys = "0.3.69"
+# WASM bindings (versão 0.2.92 para compatibilidade com browsers antigos - não usa externref)
+wasm-bindgen = "=0.2.92"
+wasm-bindgen-futures = "=0.4.42"
+js-sys = "=0.3.69"
 
 # Web APIs
-web-sys = { version = "0.3.69", features = [
+web-sys = { version = "=0.3.69", features = [
     "console",
     "Window",
     "Document",

@@ -127,26 +127,34 @@ async function loadStadium(mapPath = 'default_map.json') {
  * Cria uma nova instância do jogo
  */
 function createGame() {
+    // Tenta criar instância WASM, com fallback para demo mode se falhar
     if (wasm && wasm.RustballGame) {
-        game = new wasm.RustballGame();
-        game.set_offline_mode(true);
-        
-        // Aplica configurações salvas
-        const savedExtrapolation = localStorage.getItem('rustball_extrapolation');
-        if (savedExtrapolation !== null && game.set_extrapolation) {
-            game.set_extrapolation(parseInt(savedExtrapolation));
+        try {
+            game = new wasm.RustballGame();
+            game.set_offline_mode(true);
+            
+            // Aplica configurações salvas
+            const savedExtrapolation = localStorage.getItem('rustball_extrapolation');
+            if (savedExtrapolation !== null && game.set_extrapolation) {
+                game.set_extrapolation(parseInt(savedExtrapolation));
+            }
+            
+            const savedInputDelay = localStorage.getItem('rustball_input_delay');
+            if (savedInputDelay !== null && game.set_input_delay) {
+                game.set_input_delay(parseInt(savedInputDelay));
+            }
+            
+            console.log('Game instance created (WASM)');
+            return;
+        } catch (e) {
+            console.error('Failed to create WASM game instance:', e);
+            console.log('Falling back to demo mode');
         }
-        
-        const savedInputDelay = localStorage.getItem('rustball_input_delay');
-        if (savedInputDelay !== null && game.set_input_delay) {
-            game.set_input_delay(parseInt(savedInputDelay));
-        }
-        
-        console.log('Game instance created');
-    } else {
-        // Modo demo sem WASM
-        game = createDemoGame();
     }
+    
+    // Modo demo sem WASM (fallback)
+    game = createDemoGame();
+    console.log('Game instance created (Demo mode)');
 }
 
 /**
@@ -156,19 +164,24 @@ function createDemoGame() {
     return {
         tick: 0,
         players: [
-            { x: 210, y: 200, team: 0 },
-            { x: 630, y: 200, team: 1 },
+            { x: 210, y: 200, team: 0, holding_kick: false },
+            { x: 630, y: 200, team: 1, holding_kick: false },
         ],
         ball: { x: 420, y: 200 },
         score: { red: 0, blue: 0 },
+        _currentInput: 0,
         
         set_input(input) {
+            this._currentInput = input;
             // Move player 0 based on input
             const speed = 3;
             if (input & INPUT_UP) this.players[0].y -= speed;
             if (input & INPUT_DOWN) this.players[0].y += speed;
             if (input & INPUT_LEFT) this.players[0].x -= speed;
             if (input & INPUT_RIGHT) this.players[0].x += speed;
+            
+            // Track kick state
+            this.players[0].holding_kick = !!(input & INPUT_KICK);
         },
         
         update(dt) {
@@ -192,18 +205,21 @@ function createDemoGame() {
         },
         
         get_render_state() {
+            const self = this;
             return {
                 player_count: () => 2,
-                player_x: (i) => this.players[i].x,
-                player_y: (i) => this.players[i].y,
+                player_x: (i) => self.players[i].x,
+                player_y: (i) => self.players[i].y,
                 player_radius: () => 15,
-                player_team: (i) => this.players[i].team,
-                ball_x: () => this.ball.x,
-                ball_y: () => this.ball.y,
+                player_team: (i) => self.players[i].team,
+                player_holding_kick: (i) => self.players[i].holding_kick,
+                ball_x: () => self.ball.x,
+                ball_y: () => self.ball.y,
                 ball_radius: () => 10,
-                score_red: () => this.score.red,
-                score_blue: () => this.score.blue,
-                tick: () => this.tick,
+                score_red: () => self.score.red,
+                score_blue: () => self.score.blue,
+                tick: () => self.tick,
+                kick_radius: () => 30,
             };
         },
         
@@ -215,8 +231,8 @@ function createDemoGame() {
         score: () => `${this.score.red}-${this.score.blue}`,
         reset() {
             this.tick = 0;
-            this.players[0] = { x: 210, y: 200, team: 0 };
-            this.players[1] = { x: 630, y: 200, team: 1 };
+            this.players[0] = { x: 210, y: 200, team: 0, holding_kick: false };
+            this.players[1] = { x: 630, y: 200, team: 1, holding_kick: false };
             this.ball = { x: 420, y: 200 };
             this.score = { red: 0, blue: 0 };
         },
@@ -327,11 +343,21 @@ function setupInput() {
  * Configura os botões da UI
  */
 function setupUI() {
-    // Tenta diferentes servidores Matchbox (caso um esteja fora do ar)
-    const MATCHBOX_SERVERS = [
-        'ws://localhost:3536',  // Servidor local (se rodando)
-        'wss://match.gd', // Servidor público alternativo
-    ];
+    // Detecta se está rodando localmente ou em produção
+    const isLocalhost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+    const currentHost = window.location.hostname;
+    const isVercel = currentHost.includes('vercel.app');
+    
+    // Servidores Matchbox - ordem de prioridade baseada no ambiente
+    let MATCHBOX_SERVERS;
+    
+    if (isLocalhost) {
+        // Desenvolvimento local
+        MATCHBOX_SERVERS = ['ws://localhost:3536'];
+    } else {
+        // Produção (Vercel ou self-hosted) - usa ngrok tunnel com domínio fixo
+        MATCHBOX_SERVERS = ['wss://central-grouse-gradually.ngrok-free.app'];
+    }
     
     let currentServerIndex = 0;
 
