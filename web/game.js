@@ -295,10 +295,6 @@ function updateConnectionStatus(text, state) {
  * Desenha o campo
  */
 function drawField(fieldWidth, fieldHeight, goalWidth, goalHeight) {
-    // Fundo do campo (cor dinâmica do Stadium)
-    ctx.fillStyle = COLORS.field;
-    ctx.fillRect(0, 0, fieldWidth, fieldHeight);
-
     // Desenha shapes visuais do Stadium
     if (stadiumVisuals && stadiumVisuals.shapes) {
         for (const shape of stadiumVisuals.shapes) {
@@ -542,6 +538,14 @@ function drawBall(x, y, radius) {
 }
 
 /**
+ * Redimensiona o canvas para preencher a janela
+ */
+function resizeCanvas() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+}
+
+/**
  * Loop principal de renderização
  * 
  * Implementa Fixed Timestep Accumulator para garantir determinismo:
@@ -587,12 +591,22 @@ function gameLoop(timestamp) {
         const goalHeight = game.goal_height();
         const kickRadius = state.kick_radius();
 
-        // Limpa canvas
-        ctx.clearRect(-50, 0, canvas.width + 100, canvas.height);
+        // Limpa tela inteira
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-        // Desloca para dar espaço aos gols
+        // Preenche tela inteira com a cor da grama
+        ctx.fillStyle = COLORS.field;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        // Calcula offset para centralizar o campo (incluindo espaço dos gols)
+        const totalWidth = fieldWidth + goalWidth * 2;
+        const totalHeight = fieldHeight;
+        const offsetX = (canvas.width - totalWidth) / 2 + goalWidth;
+        const offsetY = (canvas.height - totalHeight) / 2;
+
+        // Desloca para centralizar o campo
         ctx.save();
-        ctx.translate(20, 0);
+        ctx.translate(offsetX, offsetY);
 
         // Desenha campo
         drawField(fieldWidth, fieldHeight, goalWidth, goalHeight);
@@ -641,9 +655,9 @@ async function main() {
     canvas = document.getElementById('game-canvas');
     ctx = canvas.getContext('2d');
     
-    // Configura canvas para incluir espaço dos gols
-    canvas.width = 880;
-    canvas.height = 400;
+    // Configura canvas fullscreen
+    resizeCanvas();
+    window.addEventListener('resize', resizeCanvas);
 
     // Inicializa WASM
     const wasmLoaded = await initWasm();

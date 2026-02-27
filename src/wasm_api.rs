@@ -383,8 +383,8 @@ pub struct RenderState {
     /// Times dos jogadores (0 = red, 1 = blue)
     player_teams: Vec<u8>,
     
-    /// Estados de chute dos jogadores (se está segurando tecla de chute)
-    player_holding_kick: Vec<bool>,
+    /// Estados de chute dos jogadores (se o chute está pronto/carregado)
+    player_kick_ready: Vec<bool>,
     
     /// Posição da bola
     ball_x: f32,
@@ -408,21 +408,21 @@ impl RenderState {
         let mut player_positions = Vec::with_capacity(state.players.len() * 2);
         let mut player_radii = Vec::with_capacity(state.players.len());
         let mut player_teams = Vec::with_capacity(state.players.len());
-        let mut player_holding_kick = Vec::with_capacity(state.players.len());
+        let mut player_kick_ready = Vec::with_capacity(state.players.len());
         
         for player in &state.players {
             player_positions.push(player.pos.x);
             player_positions.push(player.pos.y);
             player_radii.push(player.radius);
             player_teams.push(player.team);
-            player_holding_kick.push(player.is_holding_kick);
+            player_kick_ready.push(player.kick_ready);
         }
         
         Self {
             player_positions,
             player_radii,
             player_teams,
-            player_holding_kick,
+            player_kick_ready,
             ball_x: state.ball.pos.x,
             ball_y: state.ball.pos.y,
             ball_radius: state.ball.radius,
@@ -466,10 +466,10 @@ impl RenderState {
         self.player_teams.get(i).copied().unwrap_or(0)
     }
 
-    /// Verifica se o jogador i está segurando tecla de chute
+    /// Verifica se o chute do jogador i está pronto/carregado
     #[wasm_bindgen]
     pub fn player_holding_kick(&self, i: usize) -> bool {
-        self.player_holding_kick.get(i).copied().unwrap_or(false)
+        self.player_kick_ready.get(i).copied().unwrap_or(false)
     }
 
     /// Posição X da bola
