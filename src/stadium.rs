@@ -636,58 +636,8 @@ impl Stadium {
 
     /// Cria paredes padrão do campo (bordas + estrutura de gols)
     fn create_default_walls(&self) -> Vec<Segment> {
-        let mut walls = Vec::new();
-
-        let w = self.width;
-        let h = self.height;
-        let gw = self.goal_width;
-        let gh = self.goal_height;
-        let goal_y_start = (h - gh) / 2.0;
-        let goal_y_end = goal_y_start + gh;
-
-        // Parede superior
-        walls.push(Segment::new(Vec2::new(0.0, 0.0), Vec2::new(w, 0.0)));
-
-        // Parede inferior
-        walls.push(Segment::new(Vec2::new(0.0, h), Vec2::new(w, h)));
-
-        // Parede esquerda (com abertura para o gol)
-        walls.push(Segment::new(Vec2::new(0.0, 0.0), Vec2::new(0.0, goal_y_start)));
-        walls.push(Segment::new(Vec2::new(0.0, goal_y_end), Vec2::new(0.0, h)));
-
-        // Gol esquerdo (fundo e lados)
-        walls.push(Segment::new(
-            Vec2::new(-gw, goal_y_start),
-            Vec2::new(-gw, goal_y_end),
-        ));
-        walls.push(Segment::new(
-            Vec2::new(-gw, goal_y_start),
-            Vec2::new(0.0, goal_y_start),
-        ));
-        walls.push(Segment::new(
-            Vec2::new(-gw, goal_y_end),
-            Vec2::new(0.0, goal_y_end),
-        ));
-
-        // Parede direita (com abertura para o gol)
-        walls.push(Segment::new(Vec2::new(w, 0.0), Vec2::new(w, goal_y_start)));
-        walls.push(Segment::new(Vec2::new(w, goal_y_end), Vec2::new(w, h)));
-
-        // Gol direito (fundo e lados)
-        walls.push(Segment::new(
-            Vec2::new(w + gw, goal_y_start),
-            Vec2::new(w + gw, goal_y_end),
-        ));
-        walls.push(Segment::new(
-            Vec2::new(w, goal_y_start),
-            Vec2::new(w + gw, goal_y_start),
-        ));
-        walls.push(Segment::new(
-            Vec2::new(w, goal_y_end),
-            Vec2::new(w + gw, goal_y_end),
-        ));
-
-        walls
+        // Paredes agora são declaradas explicitamente no JSON do mapa
+        Vec::new()
     }
 }
 

@@ -3,7 +3,7 @@
   "width": 840.0,
   "height": 400.0,
   "bg_color": "#2d5a27",
-  "goal_width": 10.0,
+  "goal_width": 30.0,
   "goal_height": 140.0,
   
   "ball": {
@@ -41,10 +41,137 @@
     "cornerWall": {
       "physics": { "c_group": 8, "c_mask": 255, "bounciness": 0.7 },
       "visuals": { "visible": true, "border_color": "#4a8b3d", "border_width": 3 }
+    },
+    "outerWall": {
+      "physics": { "c_group": 8, "c_mask": 7, "bounciness": 0.7 },
+      "visuals": { "visible": true, "border_color": "#3a7a1d", "border_width": 4 }
+    },
+    "ballWall": {
+      "physics": { "c_group": 8, "c_mask": 1, "bounciness": 0.7 },
+      "visuals": { "visible": false }
+    },
+    "goalWall": {
+      "physics": { "c_group": 8, "c_mask": 1, "bounciness": 0.1 },
+      "visuals": { "visible": true, "border_color": "#f1c40f", "border_width": 3 }
     }
   },
   
   "shapes": [
+    {
+      "id": "parede_externa_topo",
+      "type": "segment",
+      "p0": [-60.0, -60.0],
+      "p1": [900.0, -60.0],
+      "trait": "outerWall"
+    },
+    {
+      "id": "parede_externa_direita",
+      "type": "segment",
+      "p0": [900.0, -60.0],
+      "p1": [900.0, 460.0],
+      "trait": "outerWall"
+    },
+    {
+      "id": "parede_externa_baixo",
+      "type": "segment",
+      "p0": [900.0, 460.0],
+      "p1": [-60.0, 460.0],
+      "trait": "outerWall"
+    },
+    {
+      "id": "parede_externa_esquerda",
+      "type": "segment",
+      "p0": [-60.0, 460.0],
+      "p1": [-60.0, -60.0],
+      "trait": "outerWall"
+    },
+    
+    {
+      "id": "parede_topo",
+      "type": "segment",
+      "p0": [0.0, 0.0],
+      "p1": [840.0, 0.0],
+      "trait": "ballWall"
+    },
+    {
+      "id": "parede_baixo",
+      "type": "segment",
+      "p0": [0.0, 400.0],
+      "p1": [840.0, 400.0],
+      "trait": "ballWall"
+    },
+    {
+      "id": "parede_esquerda_topo",
+      "type": "segment",
+      "p0": [0.0, 0.0],
+      "p1": [0.0, 130.0],
+      "trait": "ballWall"
+    },
+    {
+      "id": "parede_esquerda_baixo",
+      "type": "segment",
+      "p0": [0.0, 270.0],
+      "p1": [0.0, 400.0],
+      "trait": "ballWall"
+    },
+    {
+      "id": "parede_direita_topo",
+      "type": "segment",
+      "p0": [840.0, 0.0],
+      "p1": [840.0, 130.0],
+      "trait": "ballWall"
+    },
+    {
+      "id": "parede_direita_baixo",
+      "type": "segment",
+      "p0": [840.0, 270.0],
+      "p1": [840.0, 400.0],
+      "trait": "ballWall"
+    },
+    
+    {
+      "id": "gol_esquerdo_fundo",
+      "type": "segment",
+      "p0": [-30.0, 130.0],
+      "p1": [-30.0, 270.0],
+      "trait": "goalWall"
+    },
+    {
+      "id": "gol_esquerdo_topo",
+      "type": "segment",
+      "p0": [-30.0, 130.0],
+      "p1": [0.0, 130.0],
+      "trait": "goalWall"
+    },
+    {
+      "id": "gol_esquerdo_baixo",
+      "type": "segment",
+      "p0": [-30.0, 270.0],
+      "p1": [0.0, 270.0],
+      "trait": "goalWall"
+    },
+    {
+      "id": "gol_direito_fundo",
+      "type": "segment",
+      "p0": [870.0, 130.0],
+      "p1": [870.0, 270.0],
+      "trait": "goalWall"
+    },
+    {
+      "id": "gol_direito_topo",
+      "type": "segment",
+      "p0": [840.0, 130.0],
+      "p1": [870.0, 130.0],
+      "trait": "goalWall"
+    },
+    {
+      "id": "gol_direito_baixo",
+      "type": "segment",
+      "p0": [840.0, 270.0],
+      "p1": [870.0, 270.0],
+      "trait": "goalWall"
+    },
+    
     {
       "id": "linha_meio_campo",
       "type": "segment",

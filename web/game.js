@@ -29,6 +29,13 @@ let accumulator = 0;
 // Estado do input (bitmask)
 let inputState = 0;
 
+// Cache de estados para interpolação visual
+let previousState = null;
+let currentState = null;
+
+// Room ID atual (para multiplayer)
+let currentRoomId = null;
+
 // Constantes de input (serão definidas pelo WASM)
 let INPUT_UP = 1;
 let INPUT_DOWN = 2;
@@ -202,6 +209,47 @@ function createDemoGame() {
 }
 
 /**
+ * Gera um Room ID aleatório
+ */
+function generateRoomId() {
+    const adjectives = ['swift', 'brave', 'cool', 'epic', 'mega', 'super', 'ultra', 'blazing'];
+    const nouns = ['falcon', 'tiger', 'dragon', 'phoenix', 'thunder', 'storm', 'comet', 'rocket'];
+    const adj = adjectives[Math.floor(Math.random() * adjectives.length)];
+    const noun = nouns[Math.floor(Math.random() * nouns.length)];
+    const number = Math.floor(Math.random() * 1000);
+    return `${adj}-${noun}-${number}`;
+}
+
+/**
+ * Copia texto para o clipboard
+ */
+async function copyToClipboard(text) {
+    try {
+        await navigator.clipboard.writeText(text);
+        return true;
+    } catch (err) {
+        console.error('Failed to copy:', err);
+        return false;
+    }
+}
+
+/**
+ * Mostra/esconde o modal de multiplayer
+ */
+function toggleModal() {
+    const modal = document.getElementById('modal-overlay');
+    modal.classList.toggle('visible');
+}
+
+function showModal() {
+    document.getElementById('modal-overlay').classList.add('visible');
+}
+
+function hideModal() {
+    document.getElementById('modal-overlay').classList.remove('visible');
+}
+
+/**
  * Configura os event listeners de input
  */
 function setupInput() {
@@ -222,6 +270,19 @@ function setupInput() {
     };
 
     window.addEventListener('keydown', (e) => {
+        // Tecla ESC para abrir/fechar modal
+        if (e.code === 'Escape') {
+            toggleModal();
+            e.preventDefault();
+            return;
+        }
+        
+        // Ignora input de jogo se modal estiver aberto
+        const modalVisible = document.getElementById('modal-overlay').classList.contains('visible');
+        if (modalVisible) {
+            return;
+        }
+        
         if (keyMap[e.code]) {
             inputState |= keyMap[e.code];
             e.preventDefault();
@@ -245,41 +306,161 @@ function setupInput() {
  * Configura os botões da UI
  */
 function setupUI() {
+    // Tenta diferentes servidores Matchbox (caso um esteja fora do ar)
+    const MATCHBOX_SERVERS = [
+        'ws://localhost:3536',  // Servidor local (se rodando)
+        'wss://match.gd', // Servidor público alternativo
+    ];
+    
+    let currentServerIndex = 0;
+
+    // Botão fechar modal
+    document.getElementById('btn-close-modal').addEventListener('click', () => {
+        hideModal();
+    });
+
+    // Fechar modal clicando fora do painel
+    document.getElementById('modal-overlay').addEventListener('click', (e) => {
+        if (e.target.id === 'modal-overlay') {
+            hideModal();
+        }
+    });
+
+    // Botão Play Offline
     document.getElementById('btn-play-offline').addEventListener('click', () => {
         if (game) {
             game.set_offline_mode(true);
             game.reset();
-            updateConnectionStatus('Offline Mode', 'disconnected');
+            currentRoomId = null;
+            document.getElementById('current-room').classList.add('hidden');
+            document.getElementById('btn-disconnect').classList.add('hidden');
+            updateConnectionStatus('🟢 Modo Offline', 'disconnected');
         }
     });
 
+    // Botão Reset
     document.getElementById('btn-reset').addEventListener('click', () => {
         if (game) {
             game.reset();
         }
     });
 
-    document.getElementById('btn-connect').addEventListener('click', async () => {
-        const roomId = document.getElementById('room-id').value || 'default-room';
-        if (game && game.connect) {
-            try {
-                updateConnectionStatus('Connecting...', 'connecting');
-                await game.connect('wss://matchbox.example.com', roomId);
-                document.getElementById('btn-disconnect').style.display = 'inline-block';
-            } catch (e) {
-                console.error('Connection failed:', e);
-                updateConnectionStatus('Connection Failed', 'disconnected');
+    // Botão Criar Sala
+    document.getElementById('btn-create-room').addEventListener('click', async () => {
+        if (!game || !game.connect) {
+            updateConnectionStatus('❌ WASM não carregado', 'disconnected');
+            return;
+        }
+
+        const roomId = generateRoomId();
+        currentRoomId = roomId;
+        
+        // Mostra o room ID
+        document.getElementById('room-id-display').textContent = roomId;
+        document.getElementById('current-room').classList.remove('hidden');
+        
+        const server = MATCHBOX_SERVERS[currentServerIndex];
+        console.log('Tentando servidor:', server);
+        
+        try {
+            updateConnectionStatus(`🟡 Conectando (${server.includes('localhost') ? 'local' : 'online'})...`, 'connecting');
+            await game.connect(server, roomId);
+            updateConnectionStatus('🟡 Aguardando jogador 2...', 'connecting');
+            document.getElementById('btn-disconnect').classList.remove('hidden');
+        } catch (e) {
+            console.error('Falha ao criar sala:', e);
+            updateConnectionStatus('❌ Erro: ' + (server.includes('localhost') ? 'Servidor local offline' : 'Servidor público offline'), 'disconnected');
+            currentRoomId = null;
+            document.getElementById('current-room').classList.add('hidden');
+            
+            // Tenta próximo servidor
+            if (currentServerIndex < MATCHBOX_SERVERS.length - 1) {
+                currentServerIndex++;
+                console.log('Tentando próximo servidor automaticamente...');
+                document.getElementById('btn-create-room').click();
             }
         }
     });
 
+    // Botão Entrar em Sala
+    document.getElementById('btn-join-room').addEventListener('click', async () => {
+        if (!game || !game.connect) {
+            updateConnectionStatus('❌ WASM não carregado', 'disconnected');
+            return;
+        }
+
+        const roomId = document.getElementById('room-id-input').value.trim();
+        if (!roomId) {
+            updateConnectionStatus('❌ Digite um ID de sala', 'disconnected');
+            return;
+        }
+
+        currentRoomId = roomId;
+        
+        const server = MATCHBOX_SERVERS[currentServerIndex];
+        console.log('Tentando servidor:', server);
+        
+        try {
+            updateConnectionStatus(`🟡 Conectando (${server.includes('localhost') ? 'local' : 'online'})...`, 'connecting');
+            await game.connect(server, roomId);
+            updateConnectionStatus('🟡 Conectando ao peer...', 'connecting');
+            document.getElementById('btn-disconnect').classList.remove('hidden');
+        } catch (e) {
+            console.error('Falha ao entrar na sala:', e);
+            updateConnectionStatus('❌ Erro: ' + (server.includes('localhost') ? 'Servidor local offline' : 'Servidor público offline'), 'disconnected');
+            currentRoomId = null;
+            
+            // Tenta próximo servidor
+            if (currentServerIndex < MATCHBOX_SERVERS.length - 1) {
+                currentServerIndex++;
+                console.log('Tentando próximo servidor automaticamente...');
+                document.getElementById('btn-join-room').click();
+            }
+        }
+    });
+
+    // Botão Copiar Room ID
+    document.getElementById('btn-copy-room').addEventListener('click', async () => {
+        if (currentRoomId) {
+            const success = await copyToClipboard(currentRoomId);
+            if (success) {
+                const btn = document.getElementById('btn-copy-room');
+                const originalText = btn.textContent;
+                btn.textContent = '✅ Copiado!';
+                setTimeout(() => {
+                    btn.textContent = originalText;
+                }, 2000);
+            }
+        }
+    });
+
+    // Botão Desconectar
     document.getElementById('btn-disconnect').addEventListener('click', () => {
         if (game && game.disconnect) {
             game.disconnect();
-            document.getElementById('btn-disconnect').style.display = 'none';
-            updateConnectionStatus('Disconnected', 'disconnected');
+            currentRoomId = null;
+            document.getElementById('current-room').classList.add('hidden');
+            document.getElementById('btn-disconnect').classList.add('hidden');
+            updateConnectionStatus('🔴 Desconectado', 'disconnected');
         }
     });
+
+    // Polling para atualizar status de conexão
+    setInterval(() => {
+        if (game && game.connection_state && currentRoomId) {
+            const state = game.connection_state();
+            
+            if (state.includes('Connected')) {
+                updateConnectionStatus('🟢 Conectado! Jogando...', 'connected');
+            } else if (state.includes('Synchronizing')) {
+                updateConnectionStatus('🟡 Sincronizando com peer...', 'connecting');
+            } else if (state.includes('WaitingForPeer')) {
+                updateConnectionStatus('🟡 Aguardando jogador 2...', 'connecting');
+            } else if (state.includes('EstablishingP2P')) {
+                updateConnectionStatus('🟡 Estabelecendo conexão P2P...', 'connecting');
+            }
+        }
+    }, 500);
 }
 
 /**
@@ -538,6 +719,52 @@ function drawBall(x, y, radius) {
 }
 
 /**
+ * Interpolação linear entre dois valores
+ */
+function lerp(a, b, t) {
+    return a + (b - a) * t;
+}
+
+/**
+ * Captura um snapshot do estado do jogo em um objeto JS puro
+ * (para evitar problemas com o WASM lifecycle)
+ */
+function captureSnapshot(game) {
+    const state = game.get_render_state();
+    
+    // Extrai dados posicionais para objeto JS
+    const snapshot = {
+        ball_x: state.ball_x(),
+        ball_y: state.ball_y(),
+        ball_radius: state.ball_radius(),
+        score_red: state.score_red(),
+        score_blue: state.score_blue(),
+        tick: state.tick(),
+        kick_radius: state.kick_radius(),
+        players: []
+    };
+    
+    // Captura posições de todos os jogadores
+    const playerCount = state.player_count();
+    for (let i = 0; i < playerCount; i++) {
+        snapshot.players.push({
+            x: state.player_x(i),
+            y: state.player_y(i),
+            radius: state.player_radius(i),
+            team: state.player_team(i),
+            holding_kick: state.player_holding_kick(i)
+        });
+    }
+    
+    // Libera recursos do RenderState WASM
+    if (state.free) {
+        state.free();
+    }
+    
+    return snapshot;
+}
+
+/**
  * Redimensiona o canvas para preencher a janela
  */
 function resizeCanvas() {
@@ -571,25 +798,47 @@ function gameLoop(timestamp) {
     }
 
     if (game) {
+        // IMPORTANTE: Atualiza o estado da rede ANTES do loop de física
+        // O polling de WebRTC precisa rodar a cada frame de renderização,
+        // independentemente do timestep fixo de física. Isso permite que
+        // as mensagens de sinalização ICE sejam processadas continuamente
+        // para estabelecer conexões P2P.
+        if (game.poll_network) {
+            game.poll_network();
+        }
+        
         // Acumula tempo real passado
         accumulator += deltaTime;
 
+        // Inicializa currentState na primeira iteração
+        if (currentState === null) {
+            currentState = captureSnapshot(game);
+        }
+
         // Processa física em passos fixos de 60Hz
         while (accumulator >= FIXED_TIMESTEP) {
+            // Salva estado atual como anterior antes de atualizar
+            previousState = currentState;
+            
             game.set_input(inputState);
             game.update(FIXED_TIMESTEP);
+            
+            // Captura novo estado após atualização
+            currentState = captureSnapshot(game);
             accumulator -= FIXED_TIMESTEP;
         }
 
+        // Calcula alpha para interpolação (0.0 a 1.0)
+        const alpha = accumulator / FIXED_TIMESTEP;
+
         // Renderização visual (roda livremente)
-        const state = game.get_render_state();
         
         // Obtém dimensões do campo
         const fieldWidth = game.field_width();
         const fieldHeight = game.field_height();
         const goalWidth = game.goal_width();
         const goalHeight = game.goal_height();
-        const kickRadius = state.kick_radius();
+        const kickRadius = currentState.kick_radius;
 
         // Limpa tela inteira
         ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -611,37 +860,43 @@ function gameLoop(timestamp) {
         // Desenha campo
         drawField(fieldWidth, fieldHeight, goalWidth, goalHeight);
 
-        // Desenha jogadores
-        const playerCount = state.player_count();
-        for (let i = 0; i < playerCount; i++) {
+        // Desenha jogadores com interpolação
+        for (let i = 0; i < currentState.players.length; i++) {
+            const current = currentState.players[i];
+            const previous = (previousState && previousState.players && previousState.players[i]) 
+                ? previousState.players[i] 
+                : current;
+            
+            // Interpola posições
+            const renderX = lerp(previous.x, current.x, alpha);
+            const renderY = lerp(previous.y, current.y, alpha);
+            
             drawPlayer(
-                state.player_x(i),
-                state.player_y(i),
-                state.player_radius(i),
-                state.player_team(i),
-                state.player_holding_kick(i),
+                renderX,
+                renderY,
+                current.radius,
+                current.team,
+                current.holding_kick,
                 kickRadius
             );
         }
 
-        // Desenha bola
-        drawBall(state.ball_x(), state.ball_y(), state.ball_radius());
+        // Desenha bola com interpolação
+        const prevBall = previousState || currentState;
+        const renderBallX = lerp(prevBall.ball_x, currentState.ball_x, alpha);
+        const renderBallY = lerp(prevBall.ball_y, currentState.ball_y, alpha);
+        drawBall(renderBallX, renderBallY, currentState.ball_radius);
 
         ctx.restore();
 
         // Atualiza placar na UI
-        document.getElementById('score-red').textContent = state.score_red();
-        document.getElementById('score-blue').textContent = state.score_blue();
+        document.getElementById('score-red').textContent = currentState.score_red;
+        document.getElementById('score-blue').textContent = currentState.score_blue;
 
         // Atualiza debug info
-        document.getElementById('debug-tick').textContent = state.tick();
+        document.getElementById('debug-tick').textContent = currentState.tick;
         document.getElementById('debug-fps').textContent = currentFps;
         document.getElementById('debug-input').textContent = inputState.toString(2).padStart(5, '0');
-
-        // Libera recursos do RenderState (se for WASM)
-        if (state.free) {
-            state.free();
-        }
     }
 
     requestAnimationFrame(gameLoop);

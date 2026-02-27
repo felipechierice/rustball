@@ -229,13 +229,44 @@ impl RustballGame {
 
     /// Tick online: avança um frame via GGRS (rollback netcode)
     fn tick_online(&mut self) {
-        // Atualiza estado da rede
-        let state = self.network.update();
+        // Nota: network.update() é chamado em poll_network(), não aqui
+        let state = self.network.connection_state();
         
         if state == ConnectionState::Connected {
             // Avança o jogo com GGRS
             if let Err(e) = self.network.advance_game(self.local_input) {
                 log::error!("Game advance error: {}", e);
+            }
+        }
+    }
+
+    /// Atualiza o estado da rede (polling de socket WebRTC)
+    /// 
+    /// IMPORTANTE: Esta função DEVE ser chamada a cada frame de renderização,
+    /// independentemente do timestep de física. O WebRTC precisa processar
+    /// mensagens de sinalização (ofertas ICE, candidatos, etc.) continuamente
+    /// para estabelecer e manter conexões P2P.
+    #[wasm_bindgen]
+    pub fn poll_network(&mut self) {
+        if !self.offline_mode {
+            let state = self.network.update();
+            log::debug!("tick_online: state={:?}", state);
+            
+            // Log adicional para debugging de conexão
+            match state {
+                ConnectionState::WaitingForPeer => {
+                    log::debug!("Waiting for connection, state: {:?}", state);
+                }
+                ConnectionState::EstablishingP2P => {
+                    log::info!("Establishing P2P connection...");
+                }
+                ConnectionState::Synchronizing => {
+                    log::info!("Synchronizing with peer...");
+                }
+                ConnectionState::Connected => {
+                    // Já conectado, não precisa logar a cada frame
+                }
+                _ => {}
             }
         }
     }

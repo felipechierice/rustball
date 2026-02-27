@@ -152,6 +152,23 @@ impl NetworkManager {
 
     /// Atualiza o estado da rede (deve ser chamado a cada frame)
     pub fn update(&mut self) -> ConnectionState {
+        // Se estamos sincronizando ou conectados, precisamos pollar a sessão GGRS
+        // (o socket foi movido para dentro da sessão)
+        if self.state == ConnectionState::Synchronizing || self.state == ConnectionState::Connected {
+            if let Some(session) = &mut self.session {
+                // Poll da sessão GGRS para processar mensagens de rede
+                session.poll_remote_clients();
+                
+                if self.state == ConnectionState::Synchronizing {
+                    if matches!(session.current_state(), SessionState::Running) {
+                        log::info!("Session synchronized! Starting game.");
+                        self.state = ConnectionState::Connected;
+                    }
+                }
+            }
+            return self.state;
+        }
+        
         let socket = match &mut self.socket {
             Some(s) => s,
             None => return self.state,
@@ -186,14 +203,6 @@ impl NetworkManager {
                         self.error_message = Some(format!("Failed to start session: {:?}", e));
                     } else {
                         self.state = ConnectionState::Synchronizing;
-                    }
-                }
-            }
-            ConnectionState::Synchronizing => {
-                if let Some(session) = &self.session {
-                    if matches!(session.current_state(), SessionState::Running) {
-                        log::info!("Session synchronized! Starting game.");
-                        self.state = ConnectionState::Connected;
                     }
                 }
             }
