@@ -62,6 +62,33 @@ Se a equação retornar `0` (falso), o motor de física aborta o cálculo de dis
 
 O arquivo JSON é dividido em configurações globais, propriedades de entidades móveis (bola/players), *traits* (templates reutilizáveis) e a lista de formas geométricas (`shapes`).
 
+### 🎮 Configuração de Física (Data-Driven Gameplay)
+
+**IMPORTANTE:** Todos os parâmetros de física do jogo são definidos **exclusivamente no arquivo JSON do mapa**. Isso garante que:
+
+1. **Determinismo em Multiplayer:** Todos os jogadores em uma sessão P2P usam exatamente as mesmas regras de física
+2. **Modding:** Criadores de mapas podem ajustar a jogabilidade sem modificar o código-fonte
+3. **Variedade:** Diferentes arenas podem ter velocidades, forças e comportamentos distintos
+
+#### Propriedades do Jogador (`player`):
+
+- `kick_strength`: Força do chute (impulso aplicado à bola)
+- `max_speed`: Velocidade máxima de movimentação
+- `acceleration`: Taxa de aceleração ao pressionar direções
+- `damping`: Fricção/desaceleração natural (0.0 = para instantaneamente, 1.0 = sem fricção)
+- `kick_radius`: Raio de alcance do chute
+- `kick_speed_factor`: Fator de limitação de velocidade durante o chute (padrão: 0.9). Quando o jogador segura a tecla de chute, sua velocidade máxima é multiplicada por este valor, permitindo controle mais preciso durante chutes
+- `radius`, `mass`: Propriedades físicas do círculo de colisão
+
+#### Propriedades da Bola (`ball`):
+
+- `max_speed`: Velocidade máxima permitida
+- `damping`: Fricção/desaceleração natural
+- `bounciness`: Coeficiente de restituição (elasticidade nas colisões)
+- `radius`, `mass`: Propriedades físicas
+
+⚠️ **Nota:** Não existem sliders ou controles in-game para modificar esses valores. Isso previne trapaças em multiplayer e mantém a integridade competitiva.
+
 ### Exemplo de Estrutura Padrão:
 
 ```json
@@ -87,7 +114,8 @@ O arquivo JSON é dividido em configurações globais, propriedades de entidades
     "max_speed": 5.0,
     "damping": 0.96,
     "kick_strength": 5.0,
-    "kick_radius": 25.0
+    "kick_radius": 25.0,
+    "kick_speed_factor": 0.9
   },
 
   "traits": {

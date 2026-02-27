@@ -51,6 +51,12 @@ pub struct RustballGame {
     
     /// Input delay: frames de atraso artificial no input local (handicap)
     input_delay_frames: u8,
+    
+    /// Buffer circular de inputs para implementar input delay
+    input_buffer: Vec<u8>,
+    
+    /// Índice do próximo input no buffer circular
+    input_buffer_index: usize,
 }
 
 #[wasm_bindgen]
@@ -61,11 +67,6 @@ impl RustballGame {
         // Configura panic hook para melhor debugging
         #[cfg(feature = "console_error_panic_hook")]
         console_error_panic_hook::set_once();
-        
-        // Configura logging
-        let _ = console_log::init_with_level(log::Level::Debug);
-        
-        log::info!("RustballGame initialized!");
         
         let player_config = PlayerConfig::default();
         let ball_config = BallConfig::default();
@@ -83,6 +84,8 @@ impl RustballGame {
             accumulated_time: 0.0,
             offline_mode: true,
             input_delay_frames: 0,
+            input_buffer: vec![0; 20],
+            input_buffer_index: 0,
         }
     }
     
@@ -96,12 +99,6 @@ impl RustballGame {
             .map_err(|e| JsValue::from_str(&e))?;
         
         let baked = stadium.bake();
-        
-        log::info!("Stadium '{}' loaded: {}x{}", baked.name, baked.width, baked.height);
-        log::info!("Physics colliders: {} segments, {} circles", 
-            baked.physics_colliders.segments.len(),
-            baked.physics_colliders.circles.len()
-        );
         
         // Atualiza configurações
         self.player_config = baked.player_config;
@@ -206,6 +203,25 @@ impl RustballGame {
     pub fn set_input_delay(&mut self, frames: u8) {
         self.input_delay_frames = frames.min(20);
     }
+    
+    /// Define o username do jogador local
+    #[wasm_bindgen]
+    pub fn set_username(&mut self, username: String) {
+        let username = username.trim();
+        let username = if username.is_empty() {
+            "Player".to_string()
+        } else {
+            username.chars().take(20).collect()
+        };
+        
+        // Atualiza o jogador local (índice 0 no modo offline)
+        if !self.game_state.players.is_empty() {
+            self.game_state.players[0].username = username.clone();
+        }
+        
+        // Atualiza também no network manager para multiplayer
+        self.network.set_local_username(username);
+    }
 
     /// Atualiza o jogo (chamado a cada frame do requestAnimationFrame)
     /// 
@@ -234,8 +250,26 @@ impl RustballGame {
 
     /// Tick offline: avança um frame da simulação local
     fn tick_offline(&mut self) {
+        // Adiciona input atual no buffer circular
+        self.input_buffer[self.input_buffer_index] = self.local_input;
+        
+        // Calcula índice do input atrasado
+        let delay = self.input_delay_frames as usize;
+        let buffer_size = self.input_buffer.len();
+        let delayed_index = if delay >= buffer_size {
+            self.input_buffer_index
+        } else {
+            (self.input_buffer_index + buffer_size - delay) % buffer_size
+        };
+        
+        // Usa o input atrasado
+        let delayed_input = self.input_buffer[delayed_index];
+        
+        // Avança o índice do buffer circular
+        self.input_buffer_index = (self.input_buffer_index + 1) % buffer_size;
+        
         let mut frame_input = FrameInput::new();
-        frame_input.set_input(0, PlayerInput::new(self.local_input));
+        frame_input.set_input(0, PlayerInput::new(delayed_input));
         advance_frame(
             &mut self.game_state,
             &frame_input,
@@ -251,9 +285,26 @@ impl RustballGame {
         let state = self.network.connection_state();
         
         if state == ConnectionState::Connected {
-            // Avança o jogo com GGRS
-            if let Err(e) = self.network.advance_game(self.local_input) {
-                log::error!("Game advance error: {}", e);
+            // Adiciona input atual no buffer circular
+            self.input_buffer[self.input_buffer_index] = self.local_input;
+            
+            // Calcula índice do input atrasado
+            let delay = self.input_delay_frames as usize;
+            let buffer_size = self.input_buffer.len();
+            let delayed_index = if delay >= buffer_size {
+                self.input_buffer_index
+            } else {
+                (self.input_buffer_index + buffer_size - delay) % buffer_size
+            };
+            
+            // Usa o input atrasado
+            let delayed_input = self.input_buffer[delayed_index];
+            
+            // Avança o índice do buffer circular
+            self.input_buffer_index = (self.input_buffer_index + 1) % buffer_size;
+            
+            // Avança o jogo com GGRS usando input atrasado
+            if let Err(_e) = self.network.advance_game(delayed_input) {
             }
         }
     }
@@ -268,18 +319,14 @@ impl RustballGame {
     pub fn poll_network(&mut self) {
         if !self.offline_mode {
             let state = self.network.update();
-            log::debug!("tick_online: state={:?}", state);
             
             // Log adicional para debugging de conexão
             match state {
                 ConnectionState::WaitingForPeer => {
-                    log::debug!("Waiting for connection, state: {:?}", state);
                 }
                 ConnectionState::EstablishingP2P => {
-                    log::info!("Establishing P2P connection...");
                 }
                 ConnectionState::Synchronizing => {
-                    log::info!("Synchronizing with peer...");
                 }
                 ConnectionState::Connected => {
                     // Já conectado, não precisa logar a cada frame
@@ -303,26 +350,41 @@ impl RustballGame {
         // Calcula estado extrapolado para renderização suave
         let frames_ahead = (self.extrapolation_ms / 16.666).ceil() as u32;
         
-        let display_state = if frames_ahead > 0 && !self.offline_mode {
-            // Pega o último input de todos os jogadores para manter a inércia na predição
-            let mut future_input = self.network.last_inputs();
-            
-            // Sobrescreve apenas o input do jogador local (que é tempo-real)
-            if let Some(local_handle) = self.network.local_player_handle() {
-                future_input.set_input(local_handle, PlayerInput::new(self.local_input));
-            } else {
-                // Fallback caso não tenha handle ainda (ex: Player 0)
+        let display_state = if frames_ahead > 0 {
+            if self.offline_mode {
+                // Modo offline: extrapola usando o input atual
+                let mut future_input = FrameInput::new();
                 future_input.set_input(0, PlayerInput::new(self.local_input));
+                
+                simulate_future(
+                    state,
+                    &future_input,
+                    &self.walls,
+                    &self.player_config,
+                    &self.ball_config,
+                    frames_ahead,
+                )
+            } else {
+                // Modo online: extrapola usando inputs de todos os jogadores
+                let mut future_input = self.network.last_inputs();
+                
+                // Sobrescreve apenas o input do jogador local (que é tempo-real)
+                if let Some(local_handle) = self.network.local_player_handle() {
+                    future_input.set_input(local_handle, PlayerInput::new(self.local_input));
+                } else {
+                    // Fallback caso não tenha handle ainda (ex: Player 0)
+                    future_input.set_input(0, PlayerInput::new(self.local_input));
+                }
+                
+                simulate_future(
+                    state,
+                    &future_input,
+                    &self.walls,
+                    &self.player_config,
+                    &self.ball_config,
+                    frames_ahead,
+                )
             }
-            
-            simulate_future(
-                state,
-                &future_input,
-                &self.walls,
-                &self.player_config,
-                &self.ball_config,
-                frames_ahead,
-            )
         } else {
             state.clone()
         };
@@ -376,6 +438,18 @@ impl RustballGame {
     #[wasm_bindgen]
     pub fn kick_radius(&self) -> f32 {
         self.player_config.kick_radius
+    }
+
+    /// Retorna o índice do jogador local
+    /// No modo offline, sempre retorna 0
+    /// No modo online, retorna o handle do jogador local (0 para host, 1 para peer)
+    #[wasm_bindgen]
+    pub fn local_player_index(&self) -> usize {
+        if self.offline_mode {
+            0
+        } else {
+            self.network.local_player_handle().unwrap_or(0)
+        }
     }
 
     /// Reseta o jogo
@@ -435,6 +509,9 @@ pub struct RenderState {
     /// Estados de chute dos jogadores (se o chute está pronto/carregado)
     player_kick_ready: Vec<bool>,
     
+    /// Usernames dos jogadores (concatenados com separador '\0')
+    player_usernames: String,
+    
     /// Posição da bola
     ball_x: f32,
     ball_y: f32,
@@ -458,6 +535,7 @@ impl RenderState {
         let mut player_radii = Vec::with_capacity(state.players.len());
         let mut player_teams = Vec::with_capacity(state.players.len());
         let mut player_kick_ready = Vec::with_capacity(state.players.len());
+        let mut usernames = Vec::with_capacity(state.players.len());
         
         for player in &state.players {
             player_positions.push(player.pos.x);
@@ -465,13 +543,18 @@ impl RenderState {
             player_radii.push(player.radius);
             player_teams.push(player.team);
             player_kick_ready.push(player.kick_ready);
+            usernames.push(player.username.clone());
         }
+        
+        // Concatena usernames com separador nulo
+        let player_usernames = usernames.join("\0");
         
         Self {
             player_positions,
             player_radii,
             player_teams,
             player_kick_ready,
+            player_usernames,
             ball_x: state.ball.pos.x,
             ball_y: state.ball.pos.y,
             ball_radius: state.ball.radius,
@@ -562,6 +645,16 @@ impl RenderState {
     pub fn kick_radius(&self) -> f32 {
         self.kick_radius
     }
+    
+    /// Retorna o username do jogador i
+    #[wasm_bindgen]
+    pub fn player_username(&self, i: usize) -> String {
+        self.player_usernames
+            .split('\0')
+            .nth(i)
+            .unwrap_or("Player")
+            .to_string()
+    }
 }
 
 /// Constantes de input exportadas para JS
@@ -595,8 +688,4 @@ pub fn input_kick() -> u8 {
 pub fn wasm_main() {
     #[cfg(feature = "console_error_panic_hook")]
     console_error_panic_hook::set_once();
-    
-    let _ = console_log::init_with_level(log::Level::Debug);
-    
-    log::info!("Rustball WASM module initialized!");
 }

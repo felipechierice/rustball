@@ -54,25 +54,33 @@ let stadiumVisuals = null;
 // Cores padrão (serão sobrescritas pelo Stadium)
 let COLORS = {
     field: '#2d5a27',
-    fieldLines: '#4a8b3d',
+    fieldLines: 'rgba(255, 255, 255, 0.2)',
     playerRed: '#e74c3c',
     playerRedOutline: '#c0392b',
     playerBlue: '#3498db',
     playerBlueOutline: '#2980b9',
     ball: '#ffffff',
     ballOutline: '#bdc3c7',
-    goal: '#f1c40f',
+    goal: '#ffffff',
     goalNet: 'rgba(255, 255, 255, 0.3)',
     kickCircle: 'rgba(255, 255, 255, 0.7)',
 };
+
+// Sistema de zoom e câmera
+let currentZoom = 1.4;  // Nível de zoom atual
+const ZOOM_LEVELS = [1, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2];  // Níveis de zoom para teclas 1-7
+let cameraX = 0;  // Posição X da câmera (para seguir jogador)
+let cameraY = 0;  // Posição Y da câmera
+const CAMERA_SMOOTHING = 0.03;  // Suavização do movimento da câmera (0-1, menor = mais suave)
 
 /**
  * Inicializa o módulo WASM
  */
 async function initWasm() {
     try {
-        // Tenta carregar o módulo WASM
-        wasm = await import('../pkg/rustball.js');
+        // Tenta carregar o módulo WASM com cache-busting
+        const timestamp = Date.now();
+        wasm = await import(`../pkg/rustball.js?v=${timestamp}`);
         await wasm.default();
         
         // Obtém constantes de input
@@ -82,11 +90,8 @@ async function initWasm() {
         INPUT_RIGHT = wasm.input_right();
         INPUT_KICK = wasm.input_kick();
         
-        console.log('WASM module loaded successfully!');
         return true;
     } catch (e) {
-        console.error('Failed to load WASM module:', e);
-        console.log('Running in demo mode without WASM');
         return false;
     }
 }
@@ -113,12 +118,9 @@ async function loadStadium(mapPath = 'default_map.json') {
                 COLORS.field = stadiumVisuals.bg_color || COLORS.field;
                 COLORS.ball = stadiumVisuals.ball_color || COLORS.ball;
             }
-            
-            console.log('Stadium loaded:', stadiumVisuals?.name);
         }
         return true;
     } catch (e) {
-        console.error('Failed to load stadium:', e);
         return false;
     }
 }
@@ -133,6 +135,12 @@ function createGame() {
             game = new wasm.RustballGame();
             game.set_offline_mode(true);
             
+            // Aplica username inicial
+            const usernameInput = document.getElementById('username-input');
+            if (usernameInput && game.set_username) {
+                game.set_username(usernameInput.value.trim() || 'Player');
+            }
+            
             // Aplica configurações salvas
             const savedExtrapolation = localStorage.getItem('rustball_extrapolation');
             if (savedExtrapolation !== null && game.set_extrapolation) {
@@ -144,17 +152,13 @@ function createGame() {
                 game.set_input_delay(parseInt(savedInputDelay));
             }
             
-            console.log('Game instance created (WASM)');
             return;
         } catch (e) {
-            console.error('Failed to create WASM game instance:', e);
-            console.log('Falling back to demo mode');
         }
     }
     
     // Modo demo sem WASM (fallback)
     game = createDemoGame();
-    console.log('Game instance created (Demo mode)');
 }
 
 /**
@@ -261,7 +265,6 @@ async function copyToClipboard(text) {
         await navigator.clipboard.writeText(text);
         return true;
     } catch (err) {
-        console.error('Failed to copy:', err);
         return false;
     }
 }
@@ -306,6 +309,16 @@ function setupInput() {
         // Tecla ESC para abrir/fechar modal
         if (e.code === 'Escape') {
             toggleModal();
+            e.preventDefault();
+            return;
+        }
+        
+        // Teclas de zoom (1-7)
+        if (e.code >= 'Digit1' && e.code <= 'Digit7') {
+            const zoomIndex = parseInt(e.code.charAt(5)) - 1;  // 'Digit1' -> 0, 'Digit7' -> 6
+            if (zoomIndex >= 0 && zoomIndex < ZOOM_LEVELS.length) {
+                currentZoom = ZOOM_LEVELS[zoomIndex];
+            }
             e.preventDefault();
             return;
         }
@@ -372,6 +385,20 @@ function setupUI() {
             hideModal();
         }
     });
+    
+    // Campo de username - atualiza o username quando o usuário digita
+    document.getElementById('username-input').addEventListener('input', (e) => {
+        const username = e.target.value.trim() || 'Player';
+        if (game && game.set_username) {
+            game.set_username(username);
+        }
+    });
+    
+    // Define o username inicial ao carregar
+    const initialUsername = document.getElementById('username-input').value.trim() || 'Player';
+    if (game && game.set_username) {
+        game.set_username(initialUsername);
+    }
 
     // Botão Play Offline
     document.getElementById('btn-play-offline').addEventListener('click', () => {
@@ -407,15 +434,17 @@ function setupUI() {
         document.getElementById('current-room').classList.remove('hidden');
         
         const server = MATCHBOX_SERVERS[currentServerIndex];
-        console.log('Tentando servidor:', server);
         
         try {
             updateConnectionStatus(`🟡 Conectando (${server.includes('localhost') ? 'local' : 'online'})...`, 'connecting');
+            
+            // Recarrega o stadium antes de conectar para garantir configurações atualizadas
+            await loadStadium('default_map.json');
+            
             await game.connect(server, roomId);
             updateConnectionStatus('🟡 Aguardando jogador 2...', 'connecting');
             document.getElementById('btn-disconnect').classList.remove('hidden');
         } catch (e) {
-            console.error('Falha ao criar sala:', e);
             updateConnectionStatus('❌ Erro: ' + (server.includes('localhost') ? 'Servidor local offline' : 'Servidor público offline'), 'disconnected');
             currentRoomId = null;
             document.getElementById('current-room').classList.add('hidden');
@@ -423,7 +452,6 @@ function setupUI() {
             // Tenta próximo servidor
             if (currentServerIndex < MATCHBOX_SERVERS.length - 1) {
                 currentServerIndex++;
-                console.log('Tentando próximo servidor automaticamente...');
                 document.getElementById('btn-create-room').click();
             }
         }
@@ -445,22 +473,23 @@ function setupUI() {
         currentRoomId = roomId;
         
         const server = MATCHBOX_SERVERS[currentServerIndex];
-        console.log('Tentando servidor:', server);
         
         try {
             updateConnectionStatus(`🟡 Conectando (${server.includes('localhost') ? 'local' : 'online'})...`, 'connecting');
+            
+            // Recarrega o stadium antes de conectar para garantir configurações atualizadas
+            await loadStadium('default_map.json');
+            
             await game.connect(server, roomId);
             updateConnectionStatus('🟡 Conectando ao peer...', 'connecting');
             document.getElementById('btn-disconnect').classList.remove('hidden');
         } catch (e) {
-            console.error('Falha ao entrar na sala:', e);
             updateConnectionStatus('❌ Erro: ' + (server.includes('localhost') ? 'Servidor local offline' : 'Servidor público offline'), 'disconnected');
             currentRoomId = null;
             
             // Tenta próximo servidor
             if (currentServerIndex < MATCHBOX_SERVERS.length - 1) {
                 currentServerIndex++;
-                console.log('Tentando próximo servidor automaticamente...');
                 document.getElementById('btn-join-room').click();
             }
         }
@@ -575,27 +604,6 @@ function setupUI() {
         }
     });
 
-    // Kick strength slider (armazenado localmente, aplicado em multiplier)
-    const kickStrengthSlider = document.getElementById('setting-kick-strength');
-    const kickStrengthValue = document.getElementById('kick-strength-value');
-    
-    kickStrengthSlider.addEventListener('input', (e) => {
-        const value = parseFloat(e.target.value);
-        kickStrengthValue.textContent = `${value.toFixed(1)}x`;
-        // Nota: Isso seria aplicado como multiplier se tivéssemos a função WASM
-        localStorage.setItem('rustball_kick_strength', value);
-    });
-
-    // Player speed slider
-    const playerSpeedSlider = document.getElementById('setting-player-speed');
-    const playerSpeedValue = document.getElementById('player-speed-value');
-    
-    playerSpeedSlider.addEventListener('input', (e) => {
-        const value = parseFloat(e.target.value);
-        playerSpeedValue.textContent = `${value.toFixed(1)}x`;
-        localStorage.setItem('rustball_player_speed', value);
-    });
-
     // Debug info toggle
     const debugInfoToggle = document.getElementById('setting-debug-info');
     const debugInfoDiv = document.getElementById('debug-info');
@@ -615,12 +623,6 @@ function setupUI() {
         }
     }
 
-    const savedKickStrength = localStorage.getItem('rustball_kick_strength');
-    if (savedKickStrength !== null) {
-        kickStrengthSlider.value = savedKickStrength;
-        kickStrengthValue.textContent = `${parseFloat(savedKickStrength).toFixed(1)}x`;
-    }
-
     const savedInputDelay = localStorage.getItem('rustball_input_delay');
     if (savedInputDelay !== null) {
         const delayValue = parseInt(savedInputDelay);
@@ -629,12 +631,6 @@ function setupUI() {
         if (game && game.set_input_delay) {
             game.set_input_delay(delayValue);
         }
-    }
-
-    const savedPlayerSpeed = localStorage.getItem('rustball_player_speed');
-    if (savedPlayerSpeed !== null) {
-        playerSpeedSlider.value = savedPlayerSpeed;
-        playerSpeedValue.textContent = `${parseFloat(savedPlayerSpeed).toFixed(1)}x`;
     }
 
     const savedShowDebug = localStorage.getItem('rustball_show_debug');
@@ -658,10 +654,11 @@ function updateConnectionStatus(text, state) {
  * Desenha o campo
  */
 function drawField(fieldWidth, fieldHeight, goalWidth, goalHeight) {
-    // Desenha shapes visuais do Stadium
+    // Desenha shapes visuais do Stadium em duas passagens
     if (stadiumVisuals && stadiumVisuals.shapes) {
+        // Primeira passagem: desenha tudo exceto círculos
         for (const shape of stadiumVisuals.shapes) {
-            if (!shape.visible) continue;
+            if (!shape.visible || shape.shape_type === 'circle') continue;
             drawStadiumShape(shape);
         }
     } else {
@@ -669,13 +666,21 @@ function drawField(fieldWidth, fieldHeight, goalWidth, goalHeight) {
         drawDefaultFieldLines(fieldWidth, fieldHeight);
     }
 
-    // Gols (sempre desenhados)
+    // Gols (desenhados antes dos círculos)
     drawGoals(fieldWidth, fieldHeight, goalWidth, goalHeight);
 
-    // Bordas do campo
+    // Bordas do campo (desenhadas antes dos círculos)
     ctx.strokeStyle = COLORS.fieldLines;
     ctx.lineWidth = 3;
     ctx.strokeRect(0, 0, fieldWidth, fieldHeight);
+    
+    // Segunda passagem: desenha apenas os círculos (por cima de tudo)
+    if (stadiumVisuals && stadiumVisuals.shapes) {
+        for (const shape of stadiumVisuals.shapes) {
+            if (!shape.visible || shape.shape_type !== 'circle') continue;
+            drawStadiumShape(shape);
+        }
+    }
 }
 
 /**
@@ -834,16 +839,15 @@ function drawGoals(fieldWidth, fieldHeight, goalWidth, goalHeight) {
 /**
  * Desenha um jogador
  */
-function drawPlayer(x, y, radius, team, holdingKick, kickRadius) {
+function drawPlayer(x, y, radius, team, holdingKick, kickRadius, isLocalPlayer, username) {
     const color = team === 0 ? COLORS.playerRed : COLORS.playerBlue;
-    const outline = team === 0 ? COLORS.playerRedOutline : COLORS.playerBlueOutline;
 
-    // Círculo de chute (quando está segurando a tecla)
-    if (holdingKick) {
-        ctx.strokeStyle = COLORS.kickCircle;
-        ctx.lineWidth = 2;
+    // Indicador de jogador local (círculo branco semi-transparente)
+    if (isLocalPlayer) {
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
+        ctx.lineWidth = 3;
         ctx.beginPath();
-        ctx.arc(x, y, kickRadius, 0, Math.PI * 2);
+        ctx.arc(x, y, radius + 6, 0, Math.PI * 2);
         ctx.stroke();
     }
 
@@ -859,9 +863,9 @@ function drawPlayer(x, y, radius, team, holdingKick, kickRadius) {
     ctx.arc(x, y, radius, 0, Math.PI * 2);
     ctx.fill();
 
-    // Outline
-    ctx.strokeStyle = outline;
-    ctx.lineWidth = 2;
+    // Outline (branca se chute está pronto, preta caso contrário)
+    ctx.strokeStyle = holdingKick ? 'rgba(255, 255, 255, 0.9)' : '#000000';
+    ctx.lineWidth = holdingKick ? 3 : 2;
     ctx.stroke();
 
     // Brilho
@@ -869,6 +873,22 @@ function drawPlayer(x, y, radius, team, holdingKick, kickRadius) {
     ctx.beginPath();
     ctx.arc(x - radius * 0.3, y - radius * 0.3, radius * 0.4, 0, Math.PI * 2);
     ctx.fill();
+    
+    // Desenha o username abaixo do jogador (apenas para jogadores remotos)
+    if (username && !isLocalPlayer) {
+        ctx.save();
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
+        ctx.font = 'bold 12px Arial';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        
+        const textY = y + radius + 8;
+        
+        // Texto branco
+        ctx.fillText(username, x, textY);
+        
+        ctx.restore();
+    }
 }
 
 /**
@@ -888,15 +908,8 @@ function drawBall(x, y, radius) {
     ctx.fill();
 
     // Outline
-    ctx.strokeStyle = COLORS.ballOutline;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    // Padrão de bola de futebol (simplificado)
-    ctx.strokeStyle = '#bdc3c7';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.arc(x, y, radius * 0.5, 0, Math.PI * 2);
+    ctx.strokeStyle = '#000000';
+    ctx.lineWidth = 2;
     ctx.stroke();
 }
 
@@ -934,7 +947,8 @@ function captureSnapshot(game) {
             y: state.player_y(i),
             radius: state.player_radius(i),
             team: state.player_team(i),
-            holding_kick: state.player_holding_kick(i)
+            holding_kick: state.player_holding_kick(i),
+            username: state.player_username(i)
         });
     }
     
@@ -1029,15 +1043,81 @@ function gameLoop(timestamp) {
         ctx.fillStyle = COLORS.field;
         ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-        // Calcula offset para centralizar o campo (incluindo espaço dos gols)
+        // Calcula dimensões com zoom
+        // Margem extra além do campo onde jogadores podem ir (área das paredes externas)
+        const PLAYABLE_MARGIN = 60;
+        
         const totalWidth = fieldWidth + goalWidth * 2;
         const totalHeight = fieldHeight;
-        const offsetX = (canvas.width - totalWidth) / 2 + goalWidth;
-        const offsetY = (canvas.height - totalHeight) / 2;
+        
+        // Área total jogável inclui margem além do campo
+        const playableWidth = totalWidth + PLAYABLE_MARGIN * 2;
+        const playableHeight = totalHeight + PLAYABLE_MARGIN * 2;
+        const scaledPlayableWidth = playableWidth * currentZoom;
+        const scaledPlayableHeight = playableHeight * currentZoom;
+        
+        // Obtém o índice do jogador local para câmera
+        const localPlayerIndex = game.local_player_index ? game.local_player_index() : 0;
+        
+        // Obtém posição do jogador local (interpolada)
+        let localPlayerX = 0;
+        let localPlayerY = 0;
+        if (currentState.players.length > localPlayerIndex) {
+            const current = currentState.players[localPlayerIndex];
+            const previous = (previousState && previousState.players && previousState.players[localPlayerIndex])
+                ? previousState.players[localPlayerIndex]
+                : current;
+            localPlayerX = lerp(previous.x, current.x, alpha);
+            localPlayerY = lerp(previous.y, current.y, alpha);
+        }
+        
+        // Calcula se a área jogável com zoom cabe na tela
+        const fitsHorizontally = scaledPlayableWidth <= canvas.width;
+        const fitsVertically = scaledPlayableHeight <= canvas.height;
+        
+        // Calcula offset base para centralizar
+        let offsetX, offsetY;
+        
+        if (fitsHorizontally) {
+            // Campo cabe horizontalmente - centraliza
+            offsetX = (canvas.width - scaledPlayableWidth) / 2 + (goalWidth + PLAYABLE_MARGIN) * currentZoom;
+        } else {
+            // Campo não cabe - segue o jogador com limites
+            // Ajusta a posição do jogador para incluir o espaço do gol esquerdo e margem
+            const playerPosInTotalArea = (localPlayerX + goalWidth + PLAYABLE_MARGIN) * currentZoom;
+            const targetCameraX = playerPosInTotalArea;
+            cameraX = lerp(cameraX, targetCameraX, CAMERA_SMOOTHING);
+            
+            // Limita a câmera para não mostrar além das bordas da área jogável
+            const minCameraX = canvas.width / 2;
+            const maxCameraX = scaledPlayableWidth - canvas.width / 2;
+            const clampedCameraX = Math.max(minCameraX, Math.min(maxCameraX, cameraX));
+            
+            offsetX = canvas.width / 2 - clampedCameraX + (goalWidth + PLAYABLE_MARGIN) * currentZoom;
+        }
+        
+        if (fitsVertically) {
+            // Campo cabe verticalmente - centraliza
+            offsetY = (canvas.height - scaledPlayableHeight) / 2 + PLAYABLE_MARGIN * currentZoom;
+        } else {
+            // Campo não cabe - segue o jogador com limites
+            // Ajusta a posição do jogador para incluir a margem superior
+            const playerPosInTotalArea = (localPlayerY + PLAYABLE_MARGIN) * currentZoom;
+            const targetCameraY = playerPosInTotalArea;
+            cameraY = lerp(cameraY, targetCameraY, CAMERA_SMOOTHING);
+            
+            // Limita a câmera para não mostrar além das bordas da área jogável
+            const minCameraY = canvas.height / 2;
+            const maxCameraY = scaledPlayableHeight - canvas.height / 2;
+            const clampedCameraY = Math.max(minCameraY, Math.min(maxCameraY, cameraY));
+            
+            offsetY = canvas.height / 2 - clampedCameraY + PLAYABLE_MARGIN * currentZoom;
+        }
 
-        // Desloca para centralizar o campo
+        // Aplica transformação (translação + escala)
         ctx.save();
         ctx.translate(offsetX, offsetY);
+        ctx.scale(currentZoom, currentZoom);
 
         // Desenha campo
         drawField(fieldWidth, fieldHeight, goalWidth, goalHeight);
@@ -1057,9 +1137,10 @@ function gameLoop(timestamp) {
             const renderX = lerp(previous.x, current.x, alpha);
             const renderY = lerp(previous.y, current.y, alpha);
             
-            // Para o jogador local (índice 0), aplica o override do indicador de chute
+            // Para o jogador local, aplica o override do indicador de chute
             // Isso garante feedback visual mínimo mesmo quando o chute é instantâneo
-            const shouldShowKick = current.holding_kick || (i === 0 && showKickIndicatorOverride);
+            const shouldShowKick = current.holding_kick || (i === localPlayerIndex && showKickIndicatorOverride);
+            const isLocalPlayer = (i === localPlayerIndex);
             
             drawPlayer(
                 renderX,
@@ -1067,7 +1148,9 @@ function gameLoop(timestamp) {
                 current.radius,
                 current.team,
                 shouldShowKick,
-                kickRadius
+                kickRadius,
+                isLocalPlayer,
+                current.username
             );
         }
 
@@ -1083,10 +1166,32 @@ function gameLoop(timestamp) {
         document.getElementById('score-red').textContent = currentState.score_red;
         document.getElementById('score-blue').textContent = currentState.score_blue;
 
+        // Calcula velocidades para debug
+        let playerSpeed = 0;
+        let ballSpeed = 0;
+        
+        // Velocidade do jogador local (se existir)
+        if (previousState && previousState.players && previousState.players[localPlayerIndex]) {
+            const current = currentState.players[localPlayerIndex];
+            const previous = previousState.players[localPlayerIndex];
+            const dx = current.x - previous.x;
+            const dy = current.y - previous.y;
+            playerSpeed = Math.sqrt(dx * dx + dy * dy);
+        }
+        
+        // Velocidade da bola
+        if (previousState) {
+            const dx = currentState.ball_x - previousState.ball_x;
+            const dy = currentState.ball_y - previousState.ball_y;
+            ballSpeed = Math.sqrt(dx * dx + dy * dy);
+        }
+
         // Atualiza debug info
         document.getElementById('debug-tick').textContent = currentState.tick;
         document.getElementById('debug-fps').textContent = currentFps;
         document.getElementById('debug-input').textContent = inputState.toString(2).padStart(5, '0');
+        document.getElementById('debug-player-speed').textContent = playerSpeed.toFixed(2);
+        document.getElementById('debug-ball-speed').textContent = ballSpeed.toFixed(2);
     }
 
     requestAnimationFrame(gameLoop);
@@ -1110,7 +1215,8 @@ async function main() {
     // Cria jogo
     createGame();
 
-    // Carrega o stadium padrão
+    // IMPORTANTE: Carrega o stadium ANTES de fazer qualquer coisa
+    // Isso garante que as cores e configurações corretas sejam aplicadas
     await loadStadium('default_map.json');
 
     // Configura input e UI
@@ -1119,8 +1225,6 @@ async function main() {
 
     // Inicia loop de renderização
     requestAnimationFrame(gameLoop);
-
-    console.log('Game initialized!', wasmLoaded ? '(WASM)' : '(Demo mode)');
 }
 
 // Inicia quando o DOM estiver pronto

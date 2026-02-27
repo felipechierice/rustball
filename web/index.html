@@ -512,6 +512,14 @@
             <!-- Multiplayer Tab Content -->
             <div class="tab-content active" id="tab-multiplayer">
             
+            <!-- Seção de Username -->
+            <div class="mp-section">
+                <h3>👤 Seu Nome</h3>
+                <div class="mp-row">
+                    <input type="text" id="username-input" placeholder="Digite seu nome" maxlength="20" value="Player">
+                </div>
+            </div>
+            
             <!-- Seção de controles gerais -->
             <div class="mp-section">
             <div class="mp-row">
@@ -574,26 +582,6 @@
                             <input type="number" class="setting-value-input" id="handicap-value" min="0" max="10" value="0">
                         </div>
                     </div>
-                    <div class="setting-row">
-                        <div class="setting-label">
-                            Força do Chute
-                            <small>Potência do kick (multiplier)</small>
-                        </div>
-                        <div class="setting-control">
-                            <input type="range" id="setting-kick-strength" min="0.5" max="2" step="0.1" value="1">
-                            <span class="setting-value" id="kick-strength-value">1.0x</span>
-                        </div>
-                    </div>
-                    <div class="setting-row">
-                        <div class="setting-label">
-                            Velocidade do Jogador
-                            <small>Velocidade máxima (multiplier)</small>
-                        </div>
-                        <div class="setting-control">
-                            <input type="range" id="setting-player-speed" min="0.5" max="2" step="0.1" value="1">
-                            <span class="setting-value" id="player-speed-value">1.0x</span>
-                        </div>
-                    </div>
                 </div>
 
                 <div class="mp-section">
@@ -621,6 +609,8 @@
         <div>Tick: <span id="debug-tick">0</span></div>
         <div>FPS: <span id="debug-fps">0</span></div>
         <div>Input: <span id="debug-input">0</span></div>
+        <div>Player Speed: <span id="debug-player-speed">0.00</span></div>
+        <div>Ball Speed: <span id="debug-ball-speed">0.00</span></div>
     </div>
 
     <script type="module" src="./game.js"></script>

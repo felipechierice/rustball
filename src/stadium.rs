@@ -115,6 +115,8 @@ pub struct PlayerConfigJson {
     pub kick_strength: f32,
     #[serde(default = "default_player_kick_radius")]
     pub kick_radius: f32,
+    #[serde(default = "default_player_kick_speed_factor")]
+    pub kick_speed_factor: f32,
 }
 
 impl Default for PlayerConfigJson {
@@ -127,6 +129,7 @@ impl Default for PlayerConfigJson {
             damping: default_player_damping(),
             kick_strength: default_player_kick_strength(),
             kick_radius: default_player_kick_radius(),
+            kick_speed_factor: default_player_kick_speed_factor(),
         }
     }
 }
@@ -138,6 +141,7 @@ fn default_player_max_speed() -> f32 { 5.0 }
 fn default_player_damping() -> f32 { 0.96 }
 fn default_player_kick_strength() -> f32 { 5.0 }
 fn default_player_kick_radius() -> f32 { 28.0 }
+fn default_player_kick_speed_factor() -> f32 { 0.9 }
 
 /// Trait (template) para propriedades reutilizáveis
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -493,6 +497,7 @@ impl Stadium {
             damping: self.player.damping,
             kick_strength: self.player.kick_strength,
             kick_radius: self.player.kick_radius,
+            kick_speed_factor: self.player.kick_speed_factor,
         };
 
         BakedStadium {

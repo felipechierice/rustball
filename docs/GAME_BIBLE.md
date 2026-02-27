@@ -65,3 +65,4 @@ Sempre que gerar ou modificar código para este projeto, o Assistente de IA deve
 3. **Cuidado com State Clones:** A função de clonar o `GameState` (usada para a Extrapolação Visual a cada frame) deve ser a coisa mais rápida do jogo. Evite alocações no heap (`String`, `Vec` desnecessários) dentro das structs que sofrem cópia profunda (Deep Copy) no loop de renderização.
 4. **Resolução de Colisões:** A ordem das colisões importa para o determinismo. (Ex: Sempre resolva Players vs Players, depois Players vs Bola, depois Todos vs Paredes).
 5. **Serialização Rápida:** O `GameState` deve ser sempre serializável byte-a-byte (`bincode`) para que o GGRS consiga salvar snapshots em menos de 1ms.
+6. **Mecânicas Data-Driven:** Todas as mecânicas de gameplay (como o fator de redução de velocidade durante chute `kick_speed_factor`) devem ser configuráveis via JSON, garantindo flexibilidade sem comprometer o determinismo.

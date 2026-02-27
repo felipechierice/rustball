@@ -89,6 +89,9 @@ pub struct NetworkManager {
     /// Dimensões do campo
     field_width: f32,
     field_height: f32,
+    
+    /// Username do jogador local
+    local_username: String,
 }
 
 impl Default for NetworkManager {
@@ -120,6 +123,19 @@ impl NetworkManager {
             ball_config,
             field_width,
             field_height,
+            local_username: String::from("Player"),
+        }
+    }
+    
+    /// Define o username do jogador local
+    pub fn set_local_username(&mut self, username: String) {
+        self.local_username = username.clone();
+        // Atualiza no game_state se já estivermos conectados
+        if let Some(handle) = self.local_handle {
+            let idx = handle as usize;
+            if idx < self.game_state.players.len() {
+                self.game_state.players[idx].username = username;
+            }
         }
     }
 
@@ -133,8 +149,6 @@ impl NetworkManager {
         
         // Constrói URL com room ID
         let full_url = format!("{}/{}", signaling_url, room_id);
-        
-        log::info!("Connecting to signaling server: {}", full_url);
         
         // Cria o socket WebRTC
         let (socket, loop_fut) = WebRtcSocket::new_reliable(&full_url);
@@ -161,7 +175,6 @@ impl NetworkManager {
                 
                 if self.state == ConnectionState::Synchronizing {
                     if matches!(session.current_state(), SessionState::Running) {
-                        log::info!("Session synchronized! Starting game.");
                         self.state = ConnectionState::Connected;
                     }
                 }
@@ -185,7 +198,6 @@ impl NetworkManager {
         match self.state {
             ConnectionState::WaitingForPeer => {
                 if !connected_peers.is_empty() {
-                    log::info!("Peer connected! Starting session...");
                     self.state = ConnectionState::EstablishingP2P;
                     
                     // Determina quem é o host (peer com ID menor)
@@ -193,12 +205,8 @@ impl NetworkManager {
                     let remote_id = connected_peers[0];
                     self.is_host = local_id < remote_id;
                     
-                    log::info!("Local ID: {:?}, Remote ID: {:?}, Is host: {}", 
-                        local_id, remote_id, self.is_host);
-                    
                     // Inicia sessão GGRS
                     if let Err(e) = self.start_session(connected_peers) {
-                        log::error!("Failed to start session: {:?}", e);
                         self.state = ConnectionState::Error;
                         self.error_message = Some(format!("Failed to start session: {:?}", e));
                     } else {
@@ -209,7 +217,6 @@ impl NetworkManager {
             ConnectionState::Connected => {
                 // Verifica desconexões
                 if connected_peers.is_empty() {
-                    log::warn!("Peer disconnected!");
                     self.state = ConnectionState::Disconnected;
                     self.session = None;
                 }
@@ -322,7 +329,6 @@ impl NetworkManager {
             }
             Err(GgrsError::PredictionThreshold) => {
                 // Aguardando inputs remotos - não é erro fatal
-                log::debug!("Waiting for remote inputs...");
             }
             Err(e) => {
                 return Err(format!("GGRS error: {:?}", e));
@@ -330,8 +336,7 @@ impl NetworkManager {
         }
 
         // Processa eventos
-        for event in session.events() {
-            log::debug!("GGRS Event: {:?}", event);
+        for _event in session.events() {
         }
 
         Ok(())

@@ -46,6 +46,7 @@ pub struct PlayerConfig {
     pub damping: f32,
     pub kick_strength: f32,
     pub kick_radius: f32,
+    pub kick_speed_factor: f32,
 }
 
 impl Default for PlayerConfig {
@@ -58,6 +59,7 @@ impl Default for PlayerConfig {
             damping: 0.96,
             kick_strength: 5.0,
             kick_radius: 28.0,
+            kick_speed_factor: 0.9,
         }
     }
 }
@@ -137,7 +139,7 @@ impl PlayerInput {
 }
 
 /// Estado de um jogador
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Player {
     pub pos: Vec2,
     pub vel: Vec2,
@@ -146,6 +148,8 @@ pub struct Player {
     pub team: u8, // 0 = time vermelho, 1 = time azul
     pub is_holding_kick: bool, // Se está segurando a tecla de chute
     pub kick_ready: bool, // Se o chute está "carregado" (pronto para disparar no contato)
+    /// Nome do jogador (username)
+    pub username: String,
     /// Grupo de colisão (quem eu sou)
     pub c_group: u32,
     /// Máscara de colisão (com quem eu colido)
@@ -162,6 +166,7 @@ impl Default for Player {
             team: 0,
             is_holding_kick: false,
             kick_ready: false,
+            username: String::from("Player"),
             c_group: C_RED,
             c_mask: C_ALL,
         }
@@ -179,6 +184,7 @@ impl Player {
             team,
             is_holding_kick: false,
             kick_ready: false,
+            username: String::from("Player"),
             c_group,
             c_mask: C_ALL,
         }
@@ -190,10 +196,17 @@ impl Player {
         self.vel += dir * config.acceleration;
         
         // Limita velocidade máxima
+        // Se estiver segurando chute, aplica o fator de redução
+        let effective_max_speed = if input.is_kicking() {
+            config.max_speed * config.kick_speed_factor
+        } else {
+            config.max_speed
+        };
+        
         let speed_sq = self.vel.length_squared();
-        let max_sq = config.max_speed * config.max_speed;
+        let max_sq = effective_max_speed * effective_max_speed;
         if speed_sq > max_sq {
-            self.vel = self.vel.normalize_with_length_sq(speed_sq) * config.max_speed;
+            self.vel = self.vel.normalize_with_length_sq(speed_sq) * effective_max_speed;
         }
     }
 
@@ -451,6 +464,7 @@ impl CollisionSystem {
     }
     
     /// Verifica colisão círculo-círculo estático (collider)
+    /// A normal retornada aponta DO collider PARA o objeto móvel (para empurrá-lo para fora)
     #[inline]
     pub fn circle_collider_filtered(
         pos: Vec2,
@@ -463,7 +477,12 @@ impl CollisionSystem {
         if !Self::should_collide(c_group, c_mask, collider.c_group, collider.c_mask) {
             return None;
         }
-        Self::circle_circle(pos, radius, collider.pos, collider.radius)
+        // Inverte a ordem para que a normal aponte do collider para o objeto móvel
+        if let Some((penetration, normal)) = Self::circle_circle(collider.pos, collider.radius, pos, radius) {
+            Some((penetration, normal))
+        } else {
+            None
+        }
     }
 
     /// Resolve colisão entre dois corpos circulares (conservação de momento)
