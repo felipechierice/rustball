@@ -86,7 +86,7 @@ const CAMERA_SMOOTHING = 0.03;  // Suavização do movimento da câmera (0-1, me
 
 // Configurações de interpolação
 let interpolationEnabled = true;  // Se a interpolação está ativada
-let interpolationAlpha = 1.0;  // Multiplicador do alpha de interpolação (0-2)
+let interpolationAlpha = 0.7;  // Multiplicador do alpha de interpolação (0-2)
 
 /**
  * Inicializa o módulo WASM

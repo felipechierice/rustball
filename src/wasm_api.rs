@@ -198,8 +198,12 @@ impl RustballGame {
         self.extrapolation_ms = ms.max(0.0).min(500.0);
     }
 
-    /// Define o input delay (frames de atraso no input local)
-    /// No modo online, isso também configura o input_delay do GGRS
+    /// Define o handicap (frames de atraso no envio do input para a rede)
+    /// 
+    /// Este delay AFETA A REDE - o input é enviado atrasado para os outros peers.
+    /// O propósito é permitir que um jogador com ping muito baixo (ex: host)
+    /// adicione delay artificial para suavizar a experiência dos outros jogadores,
+    /// reduzindo rollbacks e correções no lado deles.
     #[wasm_bindgen]
     pub fn set_input_delay(&mut self, frames: u8) {
         self.input_delay_frames = frames.min(20);
@@ -291,7 +295,7 @@ impl RustballGame {
             // Adiciona input atual no buffer circular
             self.input_buffer[self.input_buffer_index] = self.local_input;
             
-            // Calcula índice do input atrasado
+            // Calcula índice do input atrasado (handicap)
             let delay = self.input_delay_frames as usize;
             let buffer_size = self.input_buffer.len();
             let delayed_index = if delay >= buffer_size {
@@ -300,13 +304,13 @@ impl RustballGame {
                 (self.input_buffer_index + buffer_size - delay) % buffer_size
             };
             
-            // Usa o input atrasado
+            // Usa o input atrasado para enviar à rede
             let delayed_input = self.input_buffer[delayed_index];
             
             // Avança o índice do buffer circular
             self.input_buffer_index = (self.input_buffer_index + 1) % buffer_size;
             
-            // Avança o jogo com GGRS usando input atrasado
+            // Avança o jogo com GGRS usando input atrasado (handicap real)
             if let Err(_e) = self.network.advance_game(delayed_input) {
             }
         }
@@ -353,12 +357,14 @@ impl RustballGame {
         // Calcula estado extrapolado para renderização suave
         let base_frames_ahead = (self.extrapolation_ms / 16.666).ceil() as u32;
         
-        // No modo online, compensamos automaticamente o input_delay do GGRS
-        // para que a extrapolação visual seja equivalente ao modo offline
+        // No modo online, compensamos automaticamente o handicap (input_delay)
+        // para que a extrapolação visual seja equivalente ao modo offline.
+        // O handicap atrasa o envio do input, então precisamos extrapolar mais
+        // para compensar visualmente.
         let frames_ahead = if self.offline_mode {
             base_frames_ahead
         } else {
-            // Adiciona o input_delay do GGRS (configurado pelo usuário) à extrapolação
+            // Adiciona o input_delay (handicap) à extrapolação
             base_frames_ahead + self.network.ggrs_input_delay() as u32
         };
         
