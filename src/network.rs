@@ -204,8 +204,28 @@ impl NetworkManager {
                 if self.state == ConnectionState::Synchronizing {
                     if matches!(session.current_state(), SessionState::Running) {
                         self.state = ConnectionState::Connected;
+                        log("GGRS session running - Connected!");
                     }
                 }
+                
+                // Verifica se a sessão GGRS detectou desconexão
+                // O GGRS marca a sessão como não-Running quando perde conexão
+                if self.state == ConnectionState::Connected {
+                    match session.current_state() {
+                        SessionState::Running => {
+                            // Tudo OK
+                        }
+                        SessionState::Synchronizing => {
+                            // Ainda sincronizando, pode acontecer após reconexão
+                            log("GGRS re-synchronizing...");
+                            self.state = ConnectionState::Synchronizing;
+                        }
+                    }
+                }
+            } else {
+                // Sessão foi perdida
+                log("GGRS session lost!");
+                self.state = ConnectionState::Disconnected;
             }
             return self.state;
         }
@@ -245,6 +265,7 @@ impl NetworkManager {
             ConnectionState::Connected => {
                 // Verifica desconexões
                 if connected_peers.is_empty() {
+                    log("All peers disconnected!");
                     self.state = ConnectionState::Disconnected;
                     self.session = None;
                 }
@@ -390,8 +411,22 @@ impl NetworkManager {
             }
             Err(GgrsError::PredictionThreshold) => {
                 // Aguardando inputs remotos - não é erro fatal
+                // Isso acontece quando estamos muito à frente do peer remoto
+            }
+            Err(GgrsError::NotSynchronized) => {
+                // Conexão perdida ou dessincronizada
+                log("GGRS: Not synchronized - connection may be lost");
+                self.state = ConnectionState::Disconnected;
+                return Err("Connection lost - not synchronized".to_string());
+            }
+            Err(GgrsError::SpectatorTooFarBehind) => {
+                // Spectador ficou muito para trás
+                log("GGRS: Spectator too far behind");
+                self.state = ConnectionState::Disconnected;
+                return Err("Connection lost - too far behind".to_string());
             }
             Err(e) => {
+                log(&format!("GGRS error: {:?}", e));
                 return Err(format!("GGRS error: {:?}", e));
             }
         }

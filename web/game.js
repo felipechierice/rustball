@@ -36,6 +36,17 @@ let currentState = null;
 // Room ID atual (para multiplayer)
 let currentRoomId = null;
 
+// Sistema de persistência de conexão WebRTC
+let networkPollingInterval = null;
+const NETWORK_POLL_INTERVAL = 50; // 20Hz de polling de rede (50ms)
+let lastConnectionState = 'Disconnected';
+let reconnectAttempts = 0;
+const MAX_RECONNECT_ATTEMPTS = 5;
+const RECONNECT_DELAY = 2000; // 2 segundos entre tentativas
+let reconnectTimeout = null;
+let lastSuccessfulServer = null;
+let lastSuccessfulRoomId = null;
+
 // Feedback visual de chute (renderização apenas, não afeta física)
 let kickPressTimestamp = 0;
 const KICK_INDICATOR_MIN_DURATION = 100; // ms - tempo mínimo que o círculo de chute aparece
@@ -289,6 +300,120 @@ function hideModal() {
     document.getElementById('modal-overlay').classList.remove('visible');
 }
 
+// ==========================================
+// Sistema de Persistência de Conexão WebRTC
+// ==========================================
+
+/**
+ * Inicia o polling de rede independente do requestAnimationFrame
+ * Isso garante que a conexão WebRTC seja mantida mesmo quando a aba está em segundo plano
+ */
+function startNetworkPolling() {
+    // Para qualquer polling existente
+    stopNetworkPolling();
+    
+    // Inicia novo polling a cada 50ms (20Hz)
+    // Isso é suficiente para manter a conexão WebRTC viva
+    networkPollingInterval = setInterval(() => {
+        if (game && game.poll_network) {
+            game.poll_network();
+            
+            // Verifica estado da conexão para detectar desconexões
+            if (game.connection_state) {
+                const state = game.connection_state();
+                checkConnectionState(state);
+            }
+        }
+    }, NETWORK_POLL_INTERVAL);
+    
+    console.log('[Rustball] Network polling started (20Hz)');
+}
+
+/**
+ * Para o polling de rede
+ */
+function stopNetworkPolling() {
+    if (networkPollingInterval) {
+        clearInterval(networkPollingInterval);
+        networkPollingInterval = null;
+        console.log('[Rustball] Network polling stopped');
+    }
+}
+
+/**
+ * Verifica o estado da conexão e tenta reconectar se necessário
+ */
+function checkConnectionState(state) {
+    // Detecta transição de conectado para desconectado
+    if (lastConnectionState.includes('Connected') && state.includes('Disconnected')) {
+        console.log('[Rustball] Connection lost! Attempting reconnect...');
+        attemptReconnect();
+    }
+    lastConnectionState = state;
+}
+
+/**
+ * Tenta reconectar ao servidor
+ */
+async function attemptReconnect() {
+    // Não tenta reconectar se não temos informações do servidor
+    if (!lastSuccessfulServer || !lastSuccessfulRoomId) {
+        console.log('[Rustball] No server info for reconnect');
+        return;
+    }
+    
+    // Verifica limite de tentativas
+    if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+        console.log('[Rustball] Max reconnect attempts reached');
+        updateConnectionStatus('❌ Conexão perdida (tentativas esgotadas)', 'disconnected');
+        stopNetworkPolling();
+        cancelReconnect();
+        return;
+    }
+    
+    reconnectAttempts++;
+    updateConnectionStatus(`🟡 Reconectando... (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})`, 'connecting');
+    
+    // Desconecta sessão anterior
+    if (game && game.disconnect) {
+        game.disconnect();
+    }
+    
+    // Aguarda um pouco antes de reconectar
+    reconnectTimeout = setTimeout(async () => {
+        try {
+            console.log(`[Rustball] Reconnect attempt ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}`);
+            
+            // Recarrega stadium para garantir estado limpo
+            await loadStadium('default_map.json');
+            
+            // Tenta reconectar
+            await game.connect(lastSuccessfulServer, lastSuccessfulRoomId);
+            
+            // Sucesso - reinicia polling
+            startNetworkPolling();
+            reconnectAttempts = 0;
+            updateConnectionStatus('🟡 Reconectando ao peer...', 'connecting');
+            
+        } catch (e) {
+            console.log(`[Rustball] Reconnect failed: ${e}`);
+            // Tenta novamente após delay
+            attemptReconnect();
+        }
+    }, RECONNECT_DELAY);
+}
+
+/**
+ * Cancela tentativa de reconexão pendente
+ */
+function cancelReconnect() {
+    if (reconnectTimeout) {
+        clearTimeout(reconnectTimeout);
+        reconnectTimeout = null;
+    }
+    reconnectAttempts = 0;
+}
+
 /**
  * Configura os event listeners de input
  */
@@ -366,15 +491,10 @@ function setupUI() {
     const isVercel = currentHost.includes('vercel.app');
     
     // Servidores Matchbox - ordem de prioridade baseada no ambiente
-    let MATCHBOX_SERVERS;
-    
-    if (isLocalhost) {
-        // Desenvolvimento local
-        MATCHBOX_SERVERS = ['ws://localhost:3536'];
-    } else {
-        // Produção (Vercel ou self-hosted) - usa ngrok tunnel com domínio fixo
-        MATCHBOX_SERVERS = ['wss://central-grouse-gradually.ngrok-free.app'];
-    }
+    // Variável global para uso nas funções de reconexão
+    window.MATCHBOX_SERVERS = isLocalhost 
+        ? ['ws://localhost:3536']
+        : ['wss://central-grouse-gradually.ngrok-free.app'];
     
     let currentServerIndex = 0;
 
@@ -407,6 +527,8 @@ function setupUI() {
     // Botão Play Offline
     document.getElementById('btn-play-offline').addEventListener('click', () => {
         if (game) {
+            stopNetworkPolling();
+            cancelReconnect();
             game.set_offline_mode(true);
             game.reset();
             currentRoomId = null;
@@ -437,7 +559,7 @@ function setupUI() {
         document.getElementById('room-id-display').textContent = roomId;
         document.getElementById('current-room').classList.remove('hidden');
         
-        const server = MATCHBOX_SERVERS[currentServerIndex];
+        const server = window.MATCHBOX_SERVERS[currentServerIndex];
         
         try {
             updateConnectionStatus(`🟡 Conectando (${server.includes('localhost') ? 'local' : 'online'})...`, 'connecting');
@@ -446,6 +568,15 @@ function setupUI() {
             await loadStadium('default_map.json');
             
             await game.connect(server, roomId);
+            
+            // Salva informações para reconexão
+            lastSuccessfulServer = server;
+            lastSuccessfulRoomId = roomId;
+            reconnectAttempts = 0;
+            
+            // Inicia polling de rede independente
+            startNetworkPolling();
+            
             updateConnectionStatus('🟡 Aguardando jogador 2...', 'connecting');
             document.getElementById('btn-disconnect').classList.remove('hidden');
         } catch (e) {
@@ -454,7 +585,7 @@ function setupUI() {
             document.getElementById('current-room').classList.add('hidden');
             
             // Tenta próximo servidor
-            if (currentServerIndex < MATCHBOX_SERVERS.length - 1) {
+            if (currentServerIndex < window.MATCHBOX_SERVERS.length - 1) {
                 currentServerIndex++;
                 document.getElementById('btn-create-room').click();
             }
@@ -476,7 +607,7 @@ function setupUI() {
 
         currentRoomId = roomId;
         
-        const server = MATCHBOX_SERVERS[currentServerIndex];
+        const server = window.MATCHBOX_SERVERS[currentServerIndex];
         
         try {
             updateConnectionStatus(`🟡 Conectando (${server.includes('localhost') ? 'local' : 'online'})...`, 'connecting');
@@ -485,6 +616,15 @@ function setupUI() {
             await loadStadium('default_map.json');
             
             await game.connect(server, roomId);
+            
+            // Salva informações para reconexão
+            lastSuccessfulServer = server;
+            lastSuccessfulRoomId = roomId;
+            reconnectAttempts = 0;
+            
+            // Inicia polling de rede independente
+            startNetworkPolling();
+            
             updateConnectionStatus('🟡 Conectando ao peer...', 'connecting');
             document.getElementById('btn-disconnect').classList.remove('hidden');
         } catch (e) {
@@ -492,7 +632,7 @@ function setupUI() {
             currentRoomId = null;
             
             // Tenta próximo servidor
-            if (currentServerIndex < MATCHBOX_SERVERS.length - 1) {
+            if (currentServerIndex < window.MATCHBOX_SERVERS.length - 1) {
                 currentServerIndex++;
                 document.getElementById('btn-join-room').click();
             }
@@ -517,8 +657,12 @@ function setupUI() {
     // Botão Desconectar
     document.getElementById('btn-disconnect').addEventListener('click', () => {
         if (game && game.disconnect) {
+            stopNetworkPolling();
+            cancelReconnect();
             game.disconnect();
             currentRoomId = null;
+            lastSuccessfulServer = null;
+            lastSuccessfulRoomId = null;
             document.getElementById('current-room').classList.add('hidden');
             document.getElementById('btn-disconnect').classList.add('hidden');
             updateConnectionStatus('🔴 Desconectado', 'disconnected');
