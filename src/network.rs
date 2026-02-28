@@ -70,6 +70,46 @@ pub struct NetworkStats {
     pub predicted_frames: u8,
 }
 
+/// Configuração de spawn para novos jogadores (late join)
+/// Define como uma nova entidade controlável é criada quando um peer conecta
+#[derive(Debug, Clone)]
+pub struct PeerSpawnConfig {
+    /// ID da entidade a criar
+    pub entity_id: u32,
+    /// Posição inicial X
+    pub x: f32,
+    /// Posição inicial Y
+    pub y: f32,
+    /// Raio da entidade
+    pub radius: f32,
+    /// Massa da entidade
+    pub mass: f32,
+    /// Cor em formato RGBA hex (0xRRGGBBAA)
+    pub color: u32,
+    /// ID do controlador (deve ser diferente do host)
+    pub controller_id: usize,
+    /// Grupo de colisão (bitmask)
+    pub c_group: u32,
+    /// Máscara de colisão (bitmask)
+    pub c_mask: u32,
+}
+
+impl Default for PeerSpawnConfig {
+    fn default() -> Self {
+        Self {
+            entity_id: 1,
+            x: 640.0,
+            y: 200.0,
+            radius: 15.0,
+            mass: 1.0,
+            color: 0x3333FFFF,
+            controller_id: 1,
+            c_group: 2,   // bit 1
+            c_mask: 11,   // bits 0,1,3 = players + paredes externas
+        }
+    }
+}
+
 /// Gerenciador de rede com Matchbox
 pub struct NetworkManager {
     /// Socket WebRTC
@@ -114,11 +154,7 @@ pub struct NetworkManager {
     /// Se já enviamos o estado do jogo para o peer
     game_state_sent: bool,
     
-    // TODO: Remover configs hardcoded - usar Entity properties
-    // player_config: PlayerConfig,
-    // ball_config: BallConfig,
-    
-    /// Dimensões do campo (deprecado, usar field.field_width/height)
+    /// Dimensões do campo (carregadas do mapa)
     field_width: f32,
     field_height: f32,
     
@@ -133,6 +169,9 @@ pub struct NetworkManager {
     
     /// Script de lógica do jogo (Rhai)
     game_script: Option<String>,
+    
+    /// Configuração de spawn para peers (late join)
+    peer_spawn_config: PeerSpawnConfig,
 }
 
 impl Default for NetworkManager {
@@ -167,7 +206,18 @@ impl NetworkManager {
             net_stats: NetworkStats::default(),
             ggrs_input_delay: 0, // Sem delay adicional por padrão
             game_script: None,
+            peer_spawn_config: PeerSpawnConfig::default(),
         }
+    }
+    
+    /// Configura o spawn de peer (late join)
+    /// Chamado pelo JS com base nas configurações do mapa
+    pub fn set_peer_spawn_config(&mut self, entity_id: u32, x: f32, y: f32, 
+                                  radius: f32, mass: f32, color: u32, controller_id: usize,
+                                  c_group: u32, c_mask: u32) {
+        self.peer_spawn_config = PeerSpawnConfig {
+            entity_id, x, y, radius, mass, color, controller_id, c_group, c_mask
+        };
     }
     
     /// Define o script de lógica do jogo
@@ -181,18 +231,9 @@ impl NetworkManager {
     }
     
     /// Define o username do jogador local
+    /// Nota: Usernames são armazenados no lado JS por enquanto
     pub fn set_local_username(&mut self, username: String) {
-        self.local_username = username.clone();
-        // TODO: Refatorar para usar sistema de entidades genéricas
-        // As entidades controláveis não têm mais campo "username" hardcoded
-        /*
-        if let Some(handle) = self.local_handle {
-            let idx = handle as usize;
-            if idx < self.game_state.entities.len() {
-                // Precisaríamos de um campo metadata ou custom_properties na Entity
-            }
-        }
-        */
+        self.local_username = username;
     }
 
     /// Conecta ao servidor de sinalização
@@ -301,14 +342,6 @@ impl NetworkManager {
                 // Host envia o estado atual do jogo para o peer
                 if !self.game_state_sent {
                     if let Some(remote_id) = self.remote_peer_id {
-                        // Log de debug: verificar entidades antes de enviar
-                        log(&format!("DEBUG: Estado antes de enviar - {} entidades:", 
-                            self.game_state.entities.len()));
-                        for (i, e) in self.game_state.entities.iter().enumerate() {
-                            log(&format!("  Entity {}: id={}, pos=({:.1},{:.1}), controller={:?}, color={:#X}", 
-                                i, e.id, e.pos.x, e.pos.y, e.controller_id, e.color));
-                        }
-                        
                         let state_bytes = self.game_state.serialize();
                         
                         // Protocolo: [MSG_TYPE:1][TICK:4][STATE_LEN:4][STATE:...]
@@ -320,8 +353,8 @@ impl NetworkManager {
                         
                         // Envia via canal confiável do Matchbox
                         socket.send(message.into_boxed_slice(), remote_id);
-                        log(&format!("Host enviou estado do jogo (tick={}, {} bytes)", 
-                            self.game_state.tick, state_bytes.len()));
+                        log(&format!("Host enviou estado (tick={}, {} entities)", 
+                            self.game_state.tick, self.game_state.entities.len()));
                         
                         self.game_state_sent = true;
                     }
@@ -358,16 +391,8 @@ impl NetworkManager {
                             let state_bytes = &message[9..9 + state_len];
                             self.game_state = GameState::deserialize(state_bytes);
                             
-                            log(&format!("Peer recebeu estado do jogo (tick={}, {} bytes)", 
-                                tick, state_len));
-                            
-                            // Log de debug: verificar entidades recebidas
-                            log(&format!("DEBUG: Estado recebido - {} entidades:", 
-                                self.game_state.entities.len()));
-                            for (i, e) in self.game_state.entities.iter().enumerate() {
-                                log(&format!("  Entity {}: id={}, pos=({:.1},{:.1}), controller={:?}, color={:#X}", 
-                                    i, e.id, e.pos.x, e.pos.y, e.controller_id, e.color));
-                            }
+                            log(&format!("Peer recebeu estado do jogo (tick={}, {} entities)", 
+                                tick, self.game_state.entities.len()));
                             
                             // Envia ACK para o host
                             let ack = vec![0x02u8]; // MSG_TYPE: ACK
@@ -423,8 +448,8 @@ impl NetworkManager {
         // - input_delay: configurável pelo usuário (0 = mais responsivo, mais rollbacks)
         log(&format!("Iniciando sessão GGRS com input_delay={}", self.ggrs_input_delay));
         
-        // TODO: Calcular num_players dinamicamente de game_state.entities com controller_id
-        let num_players = 2; // Hardcoded por hora
+        // Conta entidades controláveis para determinar número de jogadores
+        let num_players = 2; // Fixo em 2 para P2P (host + peer)
         
         let mut builder = SessionBuilder::<MatchboxGgrsConfig>::new()
             .with_num_players(num_players)
@@ -588,33 +613,35 @@ impl NetworkManager {
     }
     
     /// Spawna o jogador para o peer que está conectando (late join)
-    /// O host chama isso quando um peer conecta para adicionar o P2 ao estado
+    /// O host chama isso quando um peer conecta para adicionar a entidade do peer ao estado
+    /// Usa as configurações definidas em `peer_spawn_config`
     fn spawn_player_for_peer(&mut self) {
         use crate::entity::Entity;
         use crate::math::Vec2;
-        use crate::physics::collision_groups::{C_ALL, C_GROUP_1};
         
-        // Verifica se P2 já existe
-        let p2_exists = self.game_state.entities.iter().any(|e| e.controller_id == Some(1));
+        let config = &self.peer_spawn_config;
         
-        if !p2_exists {
-            // Cria Player 2 (azul, lado direito)
-            let mut player2 = Entity::new_dynamic(
-                1,                          // id
-                Vec2::new(640.0, 200.0),    // posição inicial lado direito
-                15.0,                        // radius
-                1.0,                         // mass
-                C_GROUP_1,                   // collision group (players)
-                C_ALL,                       // collision mask (colide com tudo)
+        // Verifica se entidade com esse controller_id já existe
+        let peer_exists = self.game_state.entities.iter()
+            .any(|e| e.controller_id == Some(config.controller_id));
+        
+        if !peer_exists {
+            let mut peer_entity = Entity::new_dynamic(
+                config.entity_id,
+                Vec2::new(config.x, config.y),
+                config.radius,
+                config.mass,
+                config.c_group,
+                config.c_mask,
             );
-            player2.set_controller(1);       // Controlado pelo player 2
-            player2.set_color(0x3333FFFF);   // Azul
+            peer_entity.set_controller(config.controller_id);
+            peer_entity.set_color(config.color);
             
-            self.game_state.entities.push(player2);
-            log(&format!("Host spawnou Player 2 para o peer (total entities: {})", 
-                self.game_state.entities.len()));
+            self.game_state.entities.push(peer_entity);
+            log(&format!("Host spawnou entidade para peer (id={}, controller={}, total={})", 
+                config.entity_id, config.controller_id, self.game_state.entities.len()));
         } else {
-            log("Player 2 já existe, não precisa spawnar");
+            log(&format!("Entidade com controller_id={} já existe", config.controller_id));
         }
     }
 
@@ -644,13 +671,9 @@ impl NetworkManager {
             Ok(stats) => {
                 // O GGRS retorna ping em microssegundos, convertemos para ms
                 let ping_ms = stats.ping / 1000;
-                // log(&format!("Ping obtido: {}ms (raw: {}μs)", ping_ms, stats.ping));
                 Some(ping_ms)
             },
-            Err(e) => {
-                // log(&format!("Erro ao obter ping: {:?}", e));
-                None
-            }
+            Err(_) => None
         }
     }
     

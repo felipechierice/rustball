@@ -113,7 +113,15 @@ async function initWasm() {
 }
 
 /**
+ * Configuração do mapa atual carregado
+ * Usado para inicialização de entidades baseada no JSON
+ */
+let currentMapConfig = null;
+
+/**
  * Carrega o Stadium JSON e envia para o WASM
+ * @param {string} mapPath - Caminho para o arquivo JSON do mapa
+ * @returns {Promise<boolean>} - True se carregou com sucesso
  */
 async function loadStadium(mapPath = 'default_map.json') {
     try {
@@ -122,6 +130,9 @@ async function loadStadium(mapPath = 'default_map.json') {
             throw new Error(`Failed to fetch ${mapPath}: ${response.status}`);
         }
         const jsonStr = await response.text();
+        
+        // Guarda configuração do mapa para uso posterior
+        currentMapConfig = JSON.parse(jsonStr);
         
         if (game && game.load_stadium) {
             game.load_stadium(jsonStr);
@@ -134,11 +145,39 @@ async function loadStadium(mapPath = 'default_map.json') {
                 COLORS.field = stadiumVisuals.bg_color || COLORS.field;
                 COLORS.ball = stadiumVisuals.ball_color || COLORS.ball;
             }
+            
+            // Configura spawn de peer se definido no mapa
+            if (currentMapConfig.entities && currentMapConfig.entities.player2) {
+                const p2 = currentMapConfig.entities.player2;
+                const color = parseColorToRGBA(p2.color);
+                const c_group = p2.c_group ?? (1 << p2.id);
+                const c_mask = p2.c_mask ?? 0xFFFFFFFF;
+                game.set_peer_spawn_config(
+                    p2.id, p2.x, p2.y, p2.radius, p2.mass, color, p2.controller_id, c_group, c_mask
+                );
+            }
         }
         return true;
     } catch (e) {
+        console.error(`Failed to load stadium: ${e.message}`);
         return false;
     }
+}
+
+/**
+ * Converte cor hexadecimal (#RRGGBB) para RGBA u32 (0xRRGGBBAA)
+ * @param {string} hexColor - Cor em formato #RRGGBB ou #RRGGBBAA
+ * @returns {number} - Cor como u32 RGBA
+ */
+function parseColorToRGBA(hexColor) {
+    if (!hexColor || typeof hexColor !== 'string') return 0xFFFFFFFF;
+    const hex = hexColor.replace('#', '');
+    if (hex.length === 6) {
+        return parseInt(hex + 'FF', 16);
+    } else if (hex.length === 8) {
+        return parseInt(hex, 16);
+    }
+    return 0xFFFFFFFF;
 }
 
 /**
@@ -164,27 +203,47 @@ async function loadGameScript(scriptPath = 'soccer.rhai') {
 }
 
 /**
- * Inicializa entidades para modo futebol (temporário até mapas JSON suportarem entidades)
- * Host cria: seu jogador (P1) e a bola
- * Quando peer conecta, o host adiciona P2 e envia o estado
+ * Inicializa entidades baseado na configuração do mapa
+ * Host cria: entidades definidas no mapa (exceto player2 que é criado via late-join)
  */
-function initSoccerEntities() {
-    if (!game || !game.add_entity) return;
+function initGameEntities() {
+    if (!game || !game.add_entity || !currentMapConfig) return;
     
-    // Player 1 (vermelho, esquerda) - O jogador local quando é host
-    game.add_entity(0, 200, 200, 15, 1.0, 0xFF3333FF, 0);
+    const entities = currentMapConfig.entities;
+    if (!entities) {
+        console.warn('No entities defined in map config');
+        return;
+    }
     
-    // Ball (branco, centro)
-    game.add_entity(2, 420, 200, 10, 0.5, 0xFFFFFFFF, -1);
+    // Cria entidade do host se definida
+    if (entities.player1) {
+        const p1 = entities.player1;
+        const color = parseColorToRGBA(p1.color);
+        const c_group = p1.c_group ?? (1 << p1.id);
+        const c_mask = p1.c_mask ?? 0xFFFFFFFF;
+        console.log(`Creating player1: c_group=${c_group}, c_mask=${c_mask}`);
+        game.add_entity(p1.id, p1.x, p1.y, p1.radius, p1.mass, color, p1.controller_id, c_group, c_mask);
+    }
     
-    // Variáveis globais de futebol
-    game.set_global_var('score_red', 0.0);
-    game.set_global_var('score_blue', 0.0);
-    game.set_global_var('game_time', 0.0);
-    game.set_global_var('p1_kick_prev', 0.0);
-    game.set_global_var('p2_kick_prev', 0.0);
+    // Cria bola se definida
+    if (entities.ball) {
+        const ball = entities.ball;
+        const color = parseColorToRGBA(ball.color);
+        const c_group = ball.c_group ?? (1 << ball.id);
+        const c_mask = ball.c_mask ?? 0xFFFFFFFF;
+        console.log(`Creating ball: c_group=${c_group}, c_mask=${c_mask}`);
+        game.add_entity(ball.id, ball.x, ball.y, ball.radius, ball.mass, color, ball.controller_id, c_group, c_mask);
+    }
     
-    console.log(`✅ Soccer entities initialized (${game.entity_count()} entities)`);
+    // Inicializa variáveis globais do mapa
+    const globalVars = currentMapConfig.global_vars;
+    if (globalVars) {
+        for (const [key, value] of Object.entries(globalVars)) {
+            game.set_global_var(key, value);
+        }
+    }
+    
+    console.log(`✅ Game entities initialized (${game.entity_count()} entities)`);
 }
 
 /**
@@ -229,10 +288,11 @@ function createGame() {
 function createDemoGame() {
     return {
         tick: 0,
+        globalVars: {},
         entities: [
-            { id: 0, x: 200, y: 200, radius: 15, color: 0xFF3333FF },  // Vermelho
-            { id: 1, x: 640, y: 200, radius: 15, color: 0x3333FFFF },  // Azul
-            { id: 2, x: 420, y: 200, radius: 10, color: 0xFFFFFFFF },  // Branco (bola)
+            { id: 0, x: 200, y: 200, radius: 15, color: 0xFF3333FF },  // Player 1
+            { id: 1, x: 640, y: 200, radius: 15, color: 0x3333FFFF },  // Player 2
+            { id: 2, x: 420, y: 200, radius: 10, color: 0xFFFFFFFF },  // Ball
         ],
         _currentInput: 0,
         
@@ -286,7 +346,11 @@ function createDemoGame() {
         goal_width: () => 10,
         goal_height: () => 140,
         current_tick: () => this.tick,
-        score: () => "0-0",
+        score: () => {
+            const scoreRed = Math.floor(this.globalVars?.score_red || 0);
+            const scoreBlue = Math.floor(this.globalVars?.score_blue || 0);
+            return `${scoreRed}-${scoreBlue}`;
+        },
         reset() {
             this.tick = 0;
             this.entities = [
@@ -297,6 +361,12 @@ function createDemoGame() {
         },
         set_offline_mode() {},
         connection_state: () => 'Disconnected',
+        set_global_var(key, value) {
+            this.globalVars[key] = value;
+        },
+        get_global_var(key) {
+            return this.globalVars[key] || 0;
+        },
     };
 }
 
@@ -477,7 +547,7 @@ async function attemptReconnect() {
             // Recarrega stadium para garantir estado limpo
             await loadStadium('default_map.json');
             await loadGameScript('soccer.rhai');
-            initSoccerEntities();
+            initGameEntities();
             
             // Tenta reconectar
             await game.connect(lastSuccessfulServer, lastSuccessfulRoomId);
@@ -620,7 +690,7 @@ function setupUI() {
             // Recria o estado do jogo mantendo a conexão
             await loadStadium('default_map.json');
             await loadGameScript('soccer.rhai');
-            initSoccerEntities();
+            initGameEntities();
         }
     });
 
@@ -1391,8 +1461,8 @@ function gameLoop(timestamp) {
             ctx.beginPath();
             ctx.arc(renderX, renderY, current.radius, 0, Math.PI * 2);
             
-            // Converte cor u32 ARGB para hex
-            const colorHex = '#' + (current.color & 0xFFFFFF).toString(16).padStart(6, '0');
+            // Converte cor u32 RRGGBBAA para hex RGB (extrai os primeiros 24 bits)
+            const colorHex = '#' + ((current.color >>> 8) & 0xFFFFFF).toString(16).padStart(6, '0');
             ctx.fillStyle = colorHex;
             ctx.fill();
             
@@ -1420,6 +1490,14 @@ function gameLoop(timestamp) {
         document.getElementById('debug-input').textContent = inputState.toString(2).padStart(5, '0');
         document.getElementById('debug-player-speed').textContent = entitySpeed.toFixed(2);
         document.getElementById('debug-ball-speed').textContent = currentState.entities.length.toString();
+        
+        // Atualiza placar
+        if (game.get_global_var) {
+            const scoreRed = Math.floor(game.get_global_var('score_red'));
+            const scoreBlue = Math.floor(game.get_global_var('score_blue'));
+            document.getElementById('score-red').textContent = scoreRed;
+            document.getElementById('score-blue').textContent = scoreBlue;
+        }
         
         // Atualiza ping (apenas em modo online)
         const ping = game.get_ping();
@@ -1459,11 +1537,11 @@ async function main() {
     // Isso garante que as cores e configurações corretas sejam aplicadas
     await loadStadium('default_map.json');
     
-    // Carrega o script de lógica do jogo (modo futebol)
+    // Carrega o script de lógica do jogo
     await loadGameScript('soccer.rhai');
     
-    // Inicializa entidades de futebol
-    initSoccerEntities();
+    // Inicializa entidades baseado na configuração do mapa
+    initGameEntities();
 
     // Configura input e UI
     setupInput();

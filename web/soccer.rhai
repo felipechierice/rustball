@@ -29,7 +29,7 @@ let PLAYER2_ID = 1;
 let BALL_ID = 2;
 
 // Configurações do chute
-let KICK_DISTANCE = 30.0;
+let KICK_DISTANCE = 5.0;
 let KICK_FORCE = 8.0;
 
 // Obtém posições
@@ -87,24 +87,36 @@ if p2_pos != () && p2_just_pressed {
 // === Detecção de Gol ===
 let ball_radius = get_radius(BALL_ID);
 
-// Gol do time azul (bola saiu pela esquerda)
-if ball_pos.x - ball_radius < 0.0 {
+// Gol do time azul (bola entrou completamente pela esquerda)
+if ball_pos.x + ball_radius < 0.0 {
     let score_blue = get_global("score_blue");
     set_global("score_blue", score_blue + 1.0);
     
     // Reset da bola para o centro
     teleport(BALL_ID, field_width / 2.0, field_height / 2.0);
     set_vel(BALL_ID, 0.0, 0.0);
+    
+    // Reset dos jogadores para posições iniciais
+    teleport(PLAYER1_ID, 200.0, 200.0);
+    set_vel(PLAYER1_ID, 0.0, 0.0);
+    teleport(PLAYER2_ID, 640.0, 200.0);
+    set_vel(PLAYER2_ID, 0.0, 0.0);
 }
 
-// Gol do time vermelho (bola saiu pela direita)
-if ball_pos.x + ball_radius > field_width {
+// Gol do time vermelho (bola entrou completamente pela direita)
+if ball_pos.x - ball_radius > field_width {
     let score_red = get_global("score_red");
     set_global("score_red", score_red + 1.0);
     
     // Reset da bola para o centro
     teleport(BALL_ID, field_width / 2.0, field_height / 2.0);
     set_vel(BALL_ID, 0.0, 0.0);
+    
+    // Reset dos jogadores para posições iniciais
+    teleport(PLAYER1_ID, 200.0, 200.0);
+    set_vel(PLAYER1_ID, 0.0, 0.0);
+    teleport(PLAYER2_ID, 640.0, 200.0);
+    set_vel(PLAYER2_ID, 0.0, 0.0);
 }
 
 // === Atualiza tempo de jogo ===

@@ -284,9 +284,6 @@ pub struct BakedStadium {
     pub goal_height: f32,
     /// Cor de fundo
     pub bg_color: String,
-    // TODO: Refatorar para usar propriedades genéricas de entidades
-    // pub ball_config: BallConfig,
-    // pub player_config: PlayerConfig,
     /// Primitivas de colisão (segmentos + círculos)
     pub physics_colliders: FieldWalls,
     /// Formas originais para renderização (sem decomposição)
@@ -478,30 +475,6 @@ impl Stadium {
         let default_walls = self.create_default_walls();
         segments.extend(default_walls);
 
-        // TODO: Refatorar para extrair propriedades de entidades do JSON
-        // e criar Entity objects dinamicamente ao invés de usar configs hardcoded
-        /*
-        let ball_config = BallConfig {
-            radius: self.ball.radius,
-            mass: self.ball.mass,
-            damping: self.ball.damping,
-            max_speed: self.ball.max_speed,
-            bounciness: self.ball.bounciness,
-            color: hex_to_rgba(&self.ball.color),
-        };
-
-        let player_config = PlayerConfig {
-            radius: self.player.radius,
-            mass: self.player.mass,
-            acceleration: self.player.acceleration,
-            max_speed: self.player.max_speed,
-            damping: self.player.damping,
-            kick_strength: self.player.kick_strength,
-            kick_radius: self.player.kick_radius,
-            kick_speed_factor: self.player.kick_speed_factor,
-        };
-        */
-
         BakedStadium {
             name: self.name.clone(),
             width: self.width,
@@ -509,8 +482,6 @@ impl Stadium {
             goal_width: self.goal_width,
             goal_height: self.goal_height,
             bg_color: self.bg_color.clone(),
-            // ball_config,
-            // player_config,
             physics_colliders: FieldWalls {
                 segments,
                 circles,
@@ -690,6 +661,7 @@ impl Stadium {
 }
 
 /// Converte cor hex para RGBA normalizado
+#[allow(dead_code)]
 fn hex_to_rgba(hex: &str) -> [f32; 4] {
     let hex = hex.trim_start_matches('#');
 

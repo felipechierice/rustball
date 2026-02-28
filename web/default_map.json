@@ -6,6 +6,50 @@
   "goal_width": 30.0,
   "goal_height": 140.0,
   
+  "entities": {
+    "player1": {
+      "id": 0,
+      "x": 200.0,
+      "y": 200.0,
+      "radius": 15.0,
+      "mass": 1.0,
+      "color": "#FF3333",
+      "controller_id": 0,
+      "c_group": 1,
+      "c_mask": 15
+    },
+    "player2": {
+      "id": 1,
+      "x": 640.0,
+      "y": 200.0,
+      "radius": 15.0,
+      "mass": 1.0,
+      "color": "#3333FF",
+      "controller_id": 1,
+      "c_group": 2,
+      "c_mask": 15
+    },
+    "ball": {
+      "id": 2,
+      "x": 420.0,
+      "y": 200.0,
+      "radius": 10.0,
+      "mass": 0.5,
+      "color": "#FFFFFF",
+      "controller_id": -1,
+      "c_group": 4,
+      "c_mask": 255
+    }
+  },
+  
+  "global_vars": {
+    "score_red": 0.0,
+    "score_blue": 0.0,
+    "game_time": 0.0,
+    "p1_kick_prev": 0.0,
+    "p2_kick_prev": 0.0
+  },
+  
   "ball": {
     "radius": 7.0,
     "mass": 0.5,
@@ -32,7 +76,7 @@
       "visuals": { "visible": true, "border_color": "rgba(255,255,255,0.2)", "border_width": 2 }
     },
     "goalNet": {
-      "physics": { "c_group": 8, "c_mask": 1, "bounciness": 0.1 },
+      "physics": { "c_group": 8, "c_mask": 4, "bounciness": 0.1 },
       "visuals": { "visible": true, "border_color": "rgba(255,255,255,0.3)", "border_width": 2 }
     },
     "wall": {
@@ -48,15 +92,15 @@
       "visuals": { "visible": true, "border_color": "#3a7a1d", "border_width": 4 }
     },
     "ballWall": {
-      "physics": { "c_group": 8, "c_mask": 1, "bounciness": 0.6 },
+      "physics": { "c_group": 8, "c_mask": 4, "bounciness": 0.6 },
       "visuals": { "visible": false }
     },
     "goalWall": {
-      "physics": { "c_group": 8, "c_mask": 255, "bounciness": 0.1 },
+      "physics": { "c_group": 8, "c_mask": 7, "bounciness": 0.1 },
       "visuals": { "visible": true, "border_color": "#ffffff", "border_width": 3 }
     },
     "goalPost": {
-      "physics": { "c_group": 8, "c_mask": 255, "bounciness": 0.5 },
+      "physics": { "c_group": 8, "c_mask": 7, "bounciness": 0.5 },
       "visuals": { "visible": true, "color": "#ffffff", "border_color": "#000000", "border_width": 2 }
     }
   },

@@ -25,10 +25,6 @@ pub struct RustballGame {
     /// Paredes do campo (colisores físicos)
     walls: FieldWalls,
     
-    // TODO: Refatorar para usar propriedades de entidades genéricas
-    // player_config: PlayerConfig,
-    // ball_config: BallConfig,
-    
     /// Estádio carregado (para dados visuais)
     stadium: Option<BakedStadium>,
     
@@ -103,8 +99,9 @@ impl RustballGame {
         // Atualiza paredes físicas
         self.walls = baked.physics_colliders.clone();
         
-        // Recria estado do jogo
+        // Recria estado do jogo com as paredes do stadium
         self.game_state = GameState::new();
+        self.game_state.field = baked.physics_colliders.clone();
         
         // IMPORTANTE: Atualiza também o NetworkManager para que o modo online
         // use as mesmas paredes do stadium carregado
@@ -118,7 +115,7 @@ impl RustballGame {
     /// Carrega um script de lógica do jogo (Rhai)
     /// 
     /// O script será executado a cada frame dentro do `advance_frame`.
-    /// Permite implementar regras customizadas (futebol, hockey, etc.)
+    /// Permite implementar regras customizadas para qualquer tipo de jogo.
     #[wasm_bindgen]
     pub fn load_game_script(&mut self, script: &str) -> Result<(), JsValue> {
         // Valida o script tentando criar um engine e executar uma vez
@@ -138,6 +135,17 @@ impl RustballGame {
         web_sys::console::log_1(&format!("✅ Game script loaded ({} bytes)", script.len()).into());
         
         Ok(())
+    }
+    
+    /// Configura o spawn de peer para late join (multiplayer)
+    /// O mapa deve definir onde e como spawnar novos jogadores
+    #[wasm_bindgen]
+    pub fn set_peer_spawn_config(&mut self, entity_id: u32, x: f32, y: f32,
+                                  radius: f32, mass: f32, color: u32, controller_id: u32,
+                                  c_group: u32, c_mask: u32) {
+        self.network.set_peer_spawn_config(
+            entity_id, x, y, radius, mass, color, controller_id as usize, c_group, c_mask
+        );
     }
     
     /// Retorna o script de jogo atual (se houver)
@@ -176,6 +184,8 @@ impl RustballGame {
         mass: f32,
         color: u32,
         controller_id: i32,
+        c_group: u32,
+        c_mask: u32,
     ) {
         use crate::entity::Entity;
         use crate::math::Vec2;
@@ -185,8 +195,8 @@ impl RustballGame {
             Vec2::new(x, y),
             radius,
             mass,
-            1 << id, // c_group único por entidade
-            0xFFFFFFFF, // c_mask colide com tudo
+            c_group,
+            c_mask,
         );
         
         entity.set_color(color);
@@ -315,9 +325,7 @@ impl RustballGame {
             username.chars().take(20).collect()
         };
         
-        // TODO: Atualizar username das entidades no futuro se necessário
-        
-        // Atualiza também no network manager para multiplayer
+        // Atualiza no network manager para multiplayer
         self.network.set_local_username(username);
     }
 
@@ -644,6 +652,7 @@ struct StadiumVisuals {
 }
 
 /// Converte RGBA normalizado para hex string
+#[allow(dead_code)]
 fn rgba_to_hex(rgba: &[f32; 4]) -> String {
     let r = (rgba[0] * 255.0) as u8;
     let g = (rgba[1] * 255.0) as u8;
