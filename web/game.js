@@ -163,6 +163,31 @@ async function loadGameScript(scriptPath = 'soccer.rhai') {
 }
 
 /**
+ * Inicializa entidades para modo futebol (temporário até mapas JSON suportarem entidades)
+ */
+function initSoccerEntities() {
+    if (!game || !game.add_entity) return;
+    
+    // Player 1 (vermelho, esquerda)
+    game.add_entity(0, 200, 200, 15, 1.0, 0xFF3333FF, 0);
+    
+    // Player 2 (azul, direita)
+    game.add_entity(1, 640, 200, 15, 1.0, 0x3333FFFF, 1);
+    
+    // Ball (branco, centro)
+    game.add_entity(2, 420, 200, 10, 0.5, 0xFFFFFFFF, -1);
+    
+    // Variáveis globais de futebol
+    game.set_global_var('score_red', 0.0);
+    game.set_global_var('score_blue', 0.0);
+    game.set_global_var('game_time', 0.0);
+    game.set_global_var('p1_kick_prev', 0.0);
+    game.set_global_var('p2_kick_prev', 0.0);
+    
+    console.log(`✅ Soccer entities initialized (${game.entity_count()} entities)`);
+}
+
+/**
  * Cria uma nova instância do jogo
  */
 function createGame() {
@@ -402,6 +427,7 @@ async function attemptReconnect() {
             // Recarrega stadium para garantir estado limpo
             await loadStadium('default_map.json');
             await loadGameScript('soccer.rhai');
+            initSoccerEntities();
             
             // Tenta reconectar
             await game.connect(lastSuccessfulServer, lastSuccessfulRoomId);
@@ -583,6 +609,7 @@ function setupUI() {
             // Recarrega o stadium antes de conectar para garantir configurações atualizadas
             await loadStadium('default_map.json');
             await loadGameScript('soccer.rhai');
+            initSoccerEntities();
             
             await game.connect(server, roomId);
             
@@ -632,6 +659,7 @@ function setupUI() {
             // Recarrega o stadium antes de conectar para garantir configurações atualizadas
             await loadStadium('default_map.json');
             await loadGameScript('soccer.rhai');
+            initSoccerEntities();
             
             await game.connect(server, roomId);
             
@@ -1434,6 +1462,9 @@ async function main() {
     
     // Carrega o script de lógica do jogo (modo futebol)
     await loadGameScript('soccer.rhai');
+    
+    // Inicializa entidades de futebol
+    initSoccerEntities();
 
     // Configura input e UI
     setupInput();

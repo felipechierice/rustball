@@ -1,14 +1,15 @@
-//! Vector Flow - Universal Engine for Real-Time Multiplayer
+//! Vector Flow - Generic 2D Physics Engine for Real-Time Multiplayer
 //! 
-//! Formerly Rustball, now evolved into a generic game engine.
+//! A deterministic, script-driven engine for browser-based multiplayer games.
 //! 
-//! Arquitetura:
-//! - Motor de física determinístico para garantir sincronização
-//! - Sistema de Entidades Genéricas (sem regras hardcoded)
-//! - GGRS para rollback networking
-//! - Matchbox para WebRTC P2P
-//! - WASM para execução no navegador
-//! - Sistema de estádios/mapas data-driven (JSON)
+//! Architecture:
+//! - Deterministic 2D physics engine (f32 precision, fixed timestep)
+//! - Generic Entity System (no game-specific logic in core)
+//! - Rhai scripting for game rules (soccer, hockey, racing, etc.)
+//! - GGRS rollback netcode for peer-to-peer multiplayer
+//! - Matchbox for WebRTC signaling and P2P connections
+//! - WASM compilation for browser execution
+//! - Data-driven maps via JSON (shapes, physics, visuals)
 
 pub mod math;
 pub mod entity;
@@ -33,7 +34,7 @@ mod integration_tests {
 
     #[test]
     fn test_full_game_simulation() {
-        let mut state = GameState::new();
+        let mut state = GameState::new_test_soccer();
         let mut inputs = FrameInput::new();
         
         // Simula entidade 0 (controlador 0) indo para a direita
@@ -56,7 +57,7 @@ mod integration_tests {
 
     #[test]
     fn test_future_simulation_consistency() {
-        let initial_state = GameState::new();
+        let initial_state = GameState::new_test_soccer();
         let inputs = FrameInput::new();
         
         // Simula 10 frames no futuro de duas formas:
@@ -75,7 +76,7 @@ mod integration_tests {
 
     #[test]
     fn test_serialization_roundtrip() {
-        let mut state = GameState::new();
+        let mut state = GameState::new_test_soccer();
         let mut inputs = FrameInput::new();
         
         // Faz algumas modificações
@@ -96,7 +97,7 @@ mod integration_tests {
 
     #[test]
     fn test_entity_system() {
-        let state = GameState::new();
+        let state = GameState::new_test_soccer();
         
         // Deve ter 3 entidades: 2 jogadores + 1 bola
         assert_eq!(state.entities.len(), 3);
@@ -107,5 +108,15 @@ mod integration_tests {
         
         // Terceira não deve ter (é a bola)
         assert_eq!(state.entities[2].controller_id, None);
+    }
+    
+    #[test]
+    fn test_empty_state() {
+        let state = GameState::new();
+        
+        // Estado genérico deve estar vazio
+        assert_eq!(state.entities.len(), 0);
+        assert_eq!(state.global_vars.len(), 0);
+        assert_eq!(state.tick, 0);
     }
 }

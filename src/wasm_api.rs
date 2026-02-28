@@ -146,6 +146,77 @@ impl RustballGame {
         self.game_script.clone()
     }
     
+    /// Retorna uma variável global do jogo (ex: placar, tempo, etc.)
+    /// Usado para UI renderizar informações gerenciadas pelo script
+    #[wasm_bindgen]
+    pub fn get_global_var(&self, key: &str) -> f32 {
+        if self.offline_mode {
+            self.game_state.global_vars.get(key).copied().unwrap_or(0.0)
+        } else {
+            self.network.game_state().global_vars.get(key).copied().unwrap_or(0.0)
+        }
+    }
+    
+    /// Cria e adiciona uma entidade ao jogo
+    /// 
+    /// # Parâmetros
+    /// * `id` - ID único da entidade
+    /// * `x, y` - Posição inicial
+    /// * `radius` - Raio do círculo de colisão
+    /// * `mass` - Massa
+    /// * `color` - Cor em hex RGBA (ex: 0xFF0000FF para vermelho)
+    /// * `controller_id` - ID do controlador (0-5) ou -1 para não controlável
+    #[wasm_bindgen]
+    pub fn add_entity(
+        &mut self,
+        id: u32,
+        x: f32,
+        y: f32,
+        radius: f32,
+        mass: f32,
+        color: u32,
+        controller_id: i32,
+    ) {
+        use crate::entity::Entity;
+        use crate::math::Vec2;
+        
+        let mut entity = Entity::new_dynamic(
+            id,
+            Vec2::new(x, y),
+            radius,
+            mass,
+            1 << id, // c_group único por entidade
+            0xFFFFFFFF, // c_mask colide com tudo
+        );
+        
+        entity.set_color(color);
+        
+        if controller_id >= 0 {
+            entity.set_controller(controller_id as usize);
+            entity.set_physics(0.5, 0.96, 5.0, 0.1); // Valores padrão para entidades controláveis
+        } else {
+            entity.set_physics(0.7, 0.99, 15.0, 0.0); // Valores padrão para entidades não controláveis
+        }
+        
+        self.game_state.add_entity(entity);
+    }
+    
+    /// Define uma variável global do jogo
+    #[wasm_bindgen]
+    pub fn set_global_var(&mut self, key: &str, value: f32) {
+        self.game_state.set_global_var(key.to_string(), value);
+    }
+    
+    /// Retorna o número de entidades no jogo
+    #[wasm_bindgen]
+    pub fn entity_count(&self) -> usize {
+        if self.offline_mode {
+            self.game_state.entities.len()
+        } else {
+            self.network.game_state().entities.len()
+        }
+    }
+    
     /// Retorna as formas visuais do estádio como JSON
     /// (para o JavaScript renderizar usando a API nativa do Canvas)
     #[wasm_bindgen]
@@ -430,12 +501,6 @@ impl RustballGame {
         }
     }
 
-    /// Retorna o placar como string "0-0" (removido - use entidades para lógica de jogo)
-    #[wasm_bindgen]
-    pub fn score(&self) -> String {
-        "0-0".to_string()
-    }
-
     /// Constantes do campo para o renderer (dinâmicas via stadium)
     #[wasm_bindgen]
     pub fn field_width(&self) -> f32 {
@@ -445,22 +510,6 @@ impl RustballGame {
     #[wasm_bindgen]
     pub fn field_height(&self) -> f32 {
         self.walls.field_height
-    }
-
-    #[wasm_bindgen]
-    pub fn goal_width(&self) -> f32 {
-        10.0 // Valor padrão (propriedade de entidade agora)
-    }
-
-    #[wasm_bindgen]
-    pub fn goal_height(&self) -> f32 {
-        140.0 // Valor padrão (propriedade de entidade agora)
-    }
-    
-    /// Retorna o raio de chute configurado (removido - propriedade de entidade agora)
-    #[wasm_bindgen]
-    pub fn kick_radius(&self) -> f32 {
-        40.0 // Valor padrão
     }
 
     /// Retorna o índice do jogador local

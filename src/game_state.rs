@@ -62,72 +62,63 @@ impl Default for GameState {
 }
 
 impl GameState {
-    /// Cria um novo estado de jogo com cenário de teste padrão
+    /// Cria um novo estado de jogo vazio (genérico)
+    /// 
+    /// Entidades e variáveis globais devem ser criadas via:
+    /// - Mapas JSON (futuro)
+    /// - Scripts Rhai
+    /// - Métodos add_entity() e set_global()
     pub fn new() -> Self {
         let field = FieldWalls::new(); // Arena retangular 840x400
         
+        Self {
+            tick: 0,
+            entities: Vec::new(),
+            global_vars: HashMap::new(),
+            field,
+        }
+    }
+    
+    /// Adiciona uma entidade ao jogo
+    pub fn add_entity(&mut self, entity: Entity) {
+        self.entities.push(entity);
+    }
+    
+    /// Define uma variável global
+    pub fn set_global_var(&mut self, key: String, value: f32) {
+        self.global_vars.insert(key, value);
+    }
+    
+    /// Cria um estado de jogo padrão para testes (futebol)
+    /// NÃO usar em produção - usar mapas JSON + scripts
+    #[cfg(test)]
+    pub fn new_test_soccer() -> Self {
+        let field = FieldWalls::new();
         let mut entities = Vec::new();
-        let mut entity_id = 0;
         
-        // Cria 2 entidades controláveis (jogadores de teste)
-        // Jogador 1 (esquerda, vermelho)
-        let mut p1 = Entity::new_dynamic(
-            entity_id,
-            Vec2::new(200.0, 200.0),
-            15.0, // radius
-            1.0,  // mass
-            1 << 0, // c_group (grupo 1)
-            0xFFFFFFFF, // c_mask (colide com tudo)
-        );
-        p1.set_controller(0);
-        p1.set_color(0xFF3333FF); // Vermelho
-        p1.set_physics(0.5, 0.96, 5.0, 0.1);
+        // Player 1
+        let mut p1 = Entity::new_dynamic(0, Vec2::new(200.0, 200.0), 15.0, 1.0, 1 << 0, 0xFFFFFFFF);
+        p1.set_controller(0).set_color(0xFF3333FF).set_physics(0.5, 0.96, 5.0, 0.1);
         entities.push(p1);
-        entity_id += 1;
         
-        // Jogador 2 (direita, azul)
-        let mut p2 = Entity::new_dynamic(
-            entity_id,
-            Vec2::new(640.0, 200.0),
-            15.0,
-            1.0,
-            1 << 1, // c_group (grupo 2)
-            0xFFFFFFFF,
-        );
-        p2.set_controller(1);
-        p2.set_color(0x3333FFFF); // Azul
-        p2.set_physics(0.5, 0.96, 5.0, 0.1);
+        // Player 2
+        let mut p2 = Entity::new_dynamic(1, Vec2::new(640.0, 200.0), 15.0, 1.0, 1 << 1, 0xFFFFFFFF);
+        p2.set_controller(1).set_color(0x3333FFFF).set_physics(0.5, 0.96, 5.0, 0.1);
         entities.push(p2);
-        entity_id += 1;
         
-        // Entidade neutra (bola/disco de teste)
-        let mut ball = Entity::new_dynamic(
-            entity_id,
-            Vec2::new(420.0, 200.0),
-            10.0, // menor
-            0.5,  // mais leve
-            1 << 2, // c_group (grupo 3)
-            0xFFFFFFFF,
-        );
-        ball.set_color(0xFFFFFFFF); // Branco
-        ball.set_physics(0.7, 0.99, 15.0, 0.0); // Sem aceleração (não controlável)
+        // Ball
+        let mut ball = Entity::new_dynamic(2, Vec2::new(420.0, 200.0), 10.0, 0.5, 1 << 2, 0xFFFFFFFF);
+        ball.set_color(0xFFFFFFFF).set_physics(0.7, 0.99, 15.0, 0.0);
         entities.push(ball);
         
-        // Inicializa variáveis globais (placar, timer, etc.)
         let mut global_vars = HashMap::new();
         global_vars.insert("score_red".to_string(), 0.0);
         global_vars.insert("score_blue".to_string(), 0.0);
         global_vars.insert("game_time".to_string(), 0.0);
-        // Variáveis para edge detection de inputs (evita bugs em multiplayer)
         global_vars.insert("p1_kick_prev".to_string(), 0.0);
         global_vars.insert("p2_kick_prev".to_string(), 0.0);
         
-        Self {
-            tick: 0,
-            entities,
-            global_vars,
-            field,
-        }
+        Self { tick: 0, entities, global_vars, field }
     }
 
     /// Serializa o estado para bytes (usado pelo GGRS para snapshots)
@@ -361,8 +352,8 @@ mod tests {
         inputs.set_input(0, GameInput::new(GameInput::RIGHT));
         
         // Simula dois estados idênticos
-        let mut state1 = GameState::new();
-        let mut state2 = GameState::new();
+        let mut state1 = GameState::new_test_soccer();
+        let mut state2 = GameState::new_test_soccer();
         
         for _ in 0..100 {
             advance_frame(&mut state1, &inputs);
@@ -375,7 +366,7 @@ mod tests {
 
     #[test]
     fn test_entity_collision() {
-        let mut state = GameState::new();
+        let mut state = GameState::new_test_soccer();
         
         // Posiciona duas entidades muito próximas para forçar colisão
         state.entities[0].pos = Vec2::new(100.0, 100.0);

@@ -1,8 +1,8 @@
-//! Motor de física determinístico para o jogo estilo Haxball.
+//! Motor de física determinístico 2D para jogos multiplayer.
 //! 
 //! Este módulo implementa:
-//! - Colisão círculo-círculo (jogadores e bola)
-//! - Colisão círculo-segmento (paredes e gols)
+//! - Colisão círculo-círculo (entidades dinâmicas)
+//! - Colisão círculo-segmento (paredes e obstáculos)
 //! - Resolução de colisões com coeficiente de restituição
 //! - Fricção e damping
 //! - Sistema de filtros de colisão via bitmasks
@@ -140,7 +140,7 @@ impl Segment {
     }
 }
 
-/// Círculo estático para colisão (decorativo como postes de gol)
+/// Círculo estático para colisão (obstáculos fixos, postes, etc.)
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CircleCollider {
     pub pos: Vec2,
