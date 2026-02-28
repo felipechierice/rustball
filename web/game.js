@@ -46,6 +46,7 @@ const RECONNECT_DELAY = 2000; // 2 segundos entre tentativas
 let reconnectTimeout = null;
 let lastSuccessfulServer = null;
 let lastSuccessfulRoomId = null;
+let currentServerIndex = 0;
 
 // Feedback visual de chute (renderização apenas, não afeta física)
 let kickPressTimestamp = 0;
@@ -164,15 +165,14 @@ async function loadGameScript(scriptPath = 'soccer.rhai') {
 
 /**
  * Inicializa entidades para modo futebol (temporário até mapas JSON suportarem entidades)
+ * Host cria: seu jogador (P1) e a bola
+ * Quando peer conecta, o host adiciona P2 e envia o estado
  */
 function initSoccerEntities() {
     if (!game || !game.add_entity) return;
     
-    // Player 1 (vermelho, esquerda)
+    // Player 1 (vermelho, esquerda) - O jogador local quando é host
     game.add_entity(0, 200, 200, 15, 1.0, 0xFF3333FF, 0);
-    
-    // Player 2 (azul, direita)
-    game.add_entity(1, 640, 200, 15, 1.0, 0x3333FFFF, 1);
     
     // Ball (branco, centro)
     game.add_entity(2, 420, 200, 10, 0.5, 0xFFFFFFFF, -1);
@@ -310,6 +310,56 @@ function generateRoomId() {
     const noun = nouns[Math.floor(Math.random() * nouns.length)];
     const number = Math.floor(Math.random() * 1000);
     return `${adj}-${noun}-${number}`;
+}
+
+/**
+ * Cria uma sala automaticamente e conecta ao servidor
+ * Esta é a função principal de inicialização de rede
+ */
+async function autoCreateRoom() {
+    if (!game || !game.connect) {
+        console.error('WASM não carregado, não é possível criar sala');
+        updateConnectionStatus('❌ WASM não carregado', 'disconnected');
+        return;
+    }
+
+    const roomId = generateRoomId();
+    currentRoomId = roomId;
+    
+    // Atualiza a UI
+    document.getElementById('room-id-display').textContent = roomId;
+    
+    const server = window.MATCHBOX_SERVERS[currentServerIndex];
+    
+    try {
+        updateConnectionStatus(`🟡 Conectando (${server.includes('localhost') ? 'local' : 'online'})...`, 'connecting');
+        
+        await game.connect(server, roomId);
+        
+        // Salva informações para reconexão
+        lastSuccessfulServer = server;
+        lastSuccessfulRoomId = roomId;
+        reconnectAttempts = 0;
+        
+        // Inicia polling de rede independente
+        startNetworkPolling();
+        
+        updateConnectionStatus('🟡 Aguardando jogador 2...', 'connecting');
+        console.log(`Sala criada: ${roomId} no servidor ${server}`);
+    } catch (e) {
+        console.error('Erro ao criar sala:', e);
+        updateConnectionStatus('❌ Erro: ' + (server.includes('localhost') ? 'Servidor local offline' : 'Servidor público offline'), 'disconnected');
+        
+        // Tenta próximo servidor
+        if (currentServerIndex < window.MATCHBOX_SERVERS.length - 1) {
+            currentServerIndex++;
+            await autoCreateRoom();
+        } else {
+            // Todos os servidores falharam, reseta e tenta novamente depois
+            currentServerIndex = 0;
+            updateConnectionStatus('❌ Todos servidores offline. Recarregue a página.', 'disconnected');
+        }
+    }
 }
 
 /**
@@ -537,8 +587,6 @@ function setupUI() {
     window.MATCHBOX_SERVERS = isLocalhost 
         ? ['ws://localhost:3536']
         : ['wss://central-grouse-gradually.ngrok-free.app'];
-    
-    let currentServerIndex = 0;
 
     // Botão fechar modal
     document.getElementById('btn-close-modal').addEventListener('click', () => {
@@ -566,77 +614,17 @@ function setupUI() {
         game.set_username(initialUsername);
     }
 
-    // Botão Play Offline
-    document.getElementById('btn-play-offline').addEventListener('click', () => {
-        if (game) {
-            stopNetworkPolling();
-            cancelReconnect();
-            game.set_offline_mode(true);
-            game.reset();
-            currentRoomId = null;
-            document.getElementById('current-room').classList.add('hidden');
-            document.getElementById('btn-disconnect').classList.add('hidden');
-            updateConnectionStatus('🟢 Modo Offline', 'disconnected');
-        }
-    });
-
     // Botão Reset
-    document.getElementById('btn-reset').addEventListener('click', () => {
+    document.getElementById('btn-reset').addEventListener('click', async () => {
         if (game) {
-            game.reset();
-        }
-    });
-
-    // Botão Criar Sala
-    document.getElementById('btn-create-room').addEventListener('click', async () => {
-        if (!game || !game.connect) {
-            updateConnectionStatus('❌ WASM não carregado', 'disconnected');
-            return;
-        }
-
-        const roomId = generateRoomId();
-        currentRoomId = roomId;
-        
-        // Mostra o room ID
-        document.getElementById('room-id-display').textContent = roomId;
-        document.getElementById('current-room').classList.remove('hidden');
-        
-        const server = window.MATCHBOX_SERVERS[currentServerIndex];
-        
-        try {
-            updateConnectionStatus(`🟡 Conectando (${server.includes('localhost') ? 'local' : 'online'})...`, 'connecting');
-            
-            // Recarrega o stadium antes de conectar para garantir configurações atualizadas
+            // Recria o estado do jogo mantendo a conexão
             await loadStadium('default_map.json');
             await loadGameScript('soccer.rhai');
             initSoccerEntities();
-            
-            await game.connect(server, roomId);
-            
-            // Salva informações para reconexão
-            lastSuccessfulServer = server;
-            lastSuccessfulRoomId = roomId;
-            reconnectAttempts = 0;
-            
-            // Inicia polling de rede independente
-            startNetworkPolling();
-            
-            updateConnectionStatus('🟡 Aguardando jogador 2...', 'connecting');
-            document.getElementById('btn-disconnect').classList.remove('hidden');
-        } catch (e) {
-            updateConnectionStatus('❌ Erro: ' + (server.includes('localhost') ? 'Servidor local offline' : 'Servidor público offline'), 'disconnected');
-            currentRoomId = null;
-            document.getElementById('current-room').classList.add('hidden');
-            
-            // Tenta próximo servidor
-            if (currentServerIndex < window.MATCHBOX_SERVERS.length - 1) {
-                currentServerIndex++;
-                document.getElementById('btn-create-room').click();
-            }
         }
     });
 
-    // Botão Entrar em Sala
+    // Botão Entrar em Outra Sala (sai da sala atual e entra em outra)
     document.getElementById('btn-join-room').addEventListener('click', async () => {
         if (!game || !game.connect) {
             updateConnectionStatus('❌ WASM não carregado', 'disconnected');
@@ -648,18 +636,26 @@ function setupUI() {
             updateConnectionStatus('❌ Digite um ID de sala', 'disconnected');
             return;
         }
+        
+        // Desconecta da sala atual
+        if (game.disconnect) {
+            stopNetworkPolling();
+            cancelReconnect();
+            game.disconnect();
+        }
 
         currentRoomId = roomId;
+        document.getElementById('room-id-display').textContent = roomId;
         
         const server = window.MATCHBOX_SERVERS[currentServerIndex];
         
         try {
             updateConnectionStatus(`🟡 Conectando (${server.includes('localhost') ? 'local' : 'online'})...`, 'connecting');
             
-            // Recarrega o stadium antes de conectar para garantir configurações atualizadas
-            await loadStadium('default_map.json');
+            // IMPORTANTE: NÃO recarregar stadium nem criar entidades aqui!
+            // O peer vai RECEBER o estado completo do host via late join.
+            // Apenas carregamos o script para que esteja disponível após conexão.
             await loadGameScript('soccer.rhai');
-            initSoccerEntities();
             
             await game.connect(server, roomId);
             
@@ -671,16 +667,18 @@ function setupUI() {
             // Inicia polling de rede independente
             startNetworkPolling();
             
-            updateConnectionStatus('🟡 Conectando ao peer...', 'connecting');
-            document.getElementById('btn-disconnect').classList.remove('hidden');
+            updateConnectionStatus('🟡 Conectando ao host...', 'connecting');
         } catch (e) {
-            updateConnectionStatus('❌ Erro: ' + (server.includes('localhost') ? 'Servidor local offline' : 'Servidor público offline'), 'disconnected');
-            currentRoomId = null;
+            updateConnectionStatus('❌ Erro ao conectar', 'disconnected');
             
             // Tenta próximo servidor
             if (currentServerIndex < window.MATCHBOX_SERVERS.length - 1) {
                 currentServerIndex++;
                 document.getElementById('btn-join-room').click();
+            } else {
+                // Fallback: cria nova sala própria
+                currentServerIndex = 0;
+                await autoCreateRoom();
             }
         }
     });
@@ -700,18 +698,15 @@ function setupUI() {
         }
     });
 
-    // Botão Desconectar
-    document.getElementById('btn-disconnect').addEventListener('click', () => {
+    // Botão Desconectar (cria nova sala própria)
+    document.getElementById('btn-disconnect').addEventListener('click', async () => {
         if (game && game.disconnect) {
             stopNetworkPolling();
             cancelReconnect();
             game.disconnect();
-            currentRoomId = null;
-            lastSuccessfulServer = null;
-            lastSuccessfulRoomId = null;
-            document.getElementById('current-room').classList.add('hidden');
-            document.getElementById('btn-disconnect').classList.add('hidden');
-            updateConnectionStatus('🔴 Desconectado', 'disconnected');
+            
+            // Cria uma nova sala automaticamente
+            await autoCreateRoom();
         }
     });
 
@@ -724,8 +719,12 @@ function setupUI() {
                 updateConnectionStatus('🟢 Conectado! Jogando...', 'connected');
             } else if (state.includes('Synchronizing')) {
                 updateConnectionStatus('🟡 Sincronizando com peer...', 'connecting');
+            } else if (state.includes('SendingGameState')) {
+                updateConnectionStatus('🟡 Enviando estado do jogo...', 'connecting');
+            } else if (state.includes('ReceivingGameState')) {
+                updateConnectionStatus('🟡 Recebendo estado do jogo...', 'connecting');
             } else if (state.includes('WaitingForPeer')) {
-                updateConnectionStatus('🟡 Aguardando jogador 2...', 'connecting');
+                updateConnectionStatus('🟢 Na sala (aguardando jogador 2)', 'connected');
             } else if (state.includes('EstablishingP2P')) {
                 updateConnectionStatus('🟡 Estabelecendo conexão P2P...', 'connecting');
             }
@@ -1279,8 +1278,8 @@ function gameLoop(timestamp) {
         // Obtém dimensões do campo
         const fieldWidth = game.field_width();
         const fieldHeight = game.field_height();
-        const goalWidth = game.goal_width();
-        const goalHeight = game.goal_height();
+        const goalWidth = stadiumVisuals?.goal_width || 10;
+        const goalHeight = stadiumVisuals?.goal_height || 140;
         const kickRadius = currentState.kick_radius;
 
         // Limpa tela inteira
@@ -1469,6 +1468,10 @@ async function main() {
     // Configura input e UI
     setupInput();
     setupUI();
+
+    // ARQUITETURA "SEMPRE ONLINE": Cria sala automaticamente ao iniciar
+    // Isso elimina a necessidade de um botão "Criar Sala" separado
+    await autoCreateRoom();
 
     // Inicia loop de renderização
     requestAnimationFrame(gameLoop);

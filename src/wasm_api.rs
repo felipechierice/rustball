@@ -256,6 +256,10 @@ impl RustballGame {
     /// Conecta ao servidor de sinalização
     #[wasm_bindgen]
     pub async fn connect(&mut self, signaling_url: &str, room_id: &str) -> Result<(), JsValue> {
+        // IMPORTANTE: Sincroniza o estado do jogo offline com o NetworkManager
+        // antes de conectar, para garantir que as entidades existam
+        self.network.sync_game_state(&self.game_state);
+        
         self.offline_mode = false;
         self.network
             .connect(signaling_url, room_id)
@@ -377,6 +381,7 @@ impl RustballGame {
         let state = self.network.connection_state();
         
         if state == ConnectionState::Connected {
+            // MODO CONECTADO: usa GGRS para sincronização
             // Adiciona input atual no buffer circular
             self.input_buffer[self.input_buffer_index] = self.local_input;
             
@@ -398,7 +403,52 @@ impl RustballGame {
             // Avança o jogo com GGRS usando input atrasado (handicap real)
             if let Err(_e) = self.network.advance_game(delayed_input) {
             }
+        } else if state == ConnectionState::WaitingForPeer {
+            // HOST SOZINHO: roda o jogo localmente enquanto aguarda peer
+            // O estado local (game_state) é o que será enviado ao peer quando conectar
+            self.tick_host_solo();
         }
+        // Nos outros estados NÃO rodamos o jogo:
+        // - SendingGameState: host está enviando estado (P2 já foi adicionado, não sobrescrever!)
+        // - ReceivingGameState: peer está esperando receber estado do host
+        // - Synchronizing: GGRS está sincronizando, não devemos modificar o estado
+        // - EstablishingP2P: conexão P2P sendo estabelecida
+    }
+    
+    /// Host roda o jogo sozinho enquanto espera peer
+    /// O estado é mantido em game_state E sincronizado com network para late join
+    fn tick_host_solo(&mut self) {
+        // Adiciona input atual no buffer circular
+        self.input_buffer[self.input_buffer_index] = self.local_input;
+        
+        // Calcula índice do input atrasado
+        let delay = self.input_delay_frames as usize;
+        let buffer_size = self.input_buffer.len();
+        let delayed_index = if delay >= buffer_size {
+            self.input_buffer_index
+        } else {
+            (self.input_buffer_index + buffer_size - delay) % buffer_size
+        };
+        
+        // Usa o input atrasado
+        let delayed_input = self.input_buffer[delayed_index];
+        
+        // Avança o índice do buffer circular
+        self.input_buffer_index = (self.input_buffer_index + 1) % buffer_size;
+        
+        let mut frame_input = FrameInput::new();
+        frame_input.set_input(0, GameInput::new(delayed_input));
+        // Player 2 não existe ainda, input vazio
+        frame_input.set_input(1, GameInput::default());
+        
+        advance_frame_with_script(
+            &mut self.game_state,
+            &frame_input,
+            self.game_script.as_deref(),
+        );
+        
+        // Sincroniza estado com o network manager para late join
+        self.network.sync_game_state(&self.game_state);
     }
 
     /// Atualiza o estado da rede (polling de socket WebRTC)
@@ -528,7 +578,7 @@ impl RustballGame {
     /// Retorna -1 se não estiver conectado ou em modo offline
     #[wasm_bindgen]
     pub fn get_ping(&self) -> i32 {
-        web_sys::console::log_1(&format!("get_ping: offline_mode = {}", self.offline_mode).into());
+        // web_sys::console::log_1(&format!("get_ping: offline_mode = {}", self.offline_mode).into());
         
         if self.offline_mode {
             return -1;
@@ -537,11 +587,11 @@ impl RustballGame {
         match self.network.get_ping() {
             Some(ping) => {
                 let ping_i32 = ping as i32;
-                web_sys::console::log_1(&format!("get_ping: retornando {}ms", ping_i32).into());
+                // web_sys::console::log_1(&format!("get_ping: retornando {}ms", ping_i32).into());
                 ping_i32
             },
             None => {
-                web_sys::console::log_1(&"get_ping: network.get_ping() retornou None".into());
+                // web_sys::console::log_1(&"get_ping: network.get_ping() retornou None".into());
                 -1
             }
         }

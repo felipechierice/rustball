@@ -520,38 +520,35 @@
                 </div>
             </div>
             
-            <!-- Seção de controles gerais -->
-            <div class="mp-section">
-            <div class="mp-row">
-                <button class="btn-primary" id="btn-play-offline">🎮 Play Offline</button>
-                <button class="btn-secondary" id="btn-reset">🔄 Reset Game</button>
+            <!-- Seção da sala atual (sempre visível) -->
+            <div class="mp-section" id="my-room-section">
+                <h3>🏠 Sua Sala</h3>
+                <div id="current-room">
+                    ID da Sala: <strong id="room-id-display">Conectando...</strong>
+                    <button class="btn-copy" id="btn-copy-room">📋 Copiar</button>
+                </div>
+                <div class="mp-row" style="margin-top: 10px;">
+                    <button class="btn-secondary" id="btn-reset">🔄 Reset Game</button>
+                </div>
             </div>
-        </div>
 
-        <!-- Seção criar sala -->
-        <div class="mp-section" id="create-room-section">
-            <h3>🎯 Criar Sala (Host)</h3>
-            <div class="mp-row">
-                <button class="btn-primary" id="btn-create-room">🚀 Criar Nova Sala</button>
-            </div>
-            <div id="current-room" class="hidden">
-                ID da Sala: <strong id="room-id-display"></strong>
-                <button class="btn-copy" id="btn-copy-room">📋 Copiar</button>
-            </div>
-        </div>
-
-        <!-- Seção entrar em sala -->
+        <!-- Seção entrar em outra sala -->
         <div class="mp-section" id="join-room-section">
-            <h3>🔗 Entrar em Sala</h3>
+            <h3>🔗 Entrar em Outra Sala</h3>
+            <p style="color: #888; font-size: 12px; margin-bottom: 10px;">
+                Ao entrar, você sairá da sua sala atual
+            </p>
             <div class="mp-row">
                 <input type="text" id="room-id-input" placeholder="Cole o ID da sala aqui">
                 <button class="btn-primary" id="btn-join-room">➡️ Entrar</button>
             </div>
+            <div class="mp-row" style="margin-top: 10px;">
+                <button class="btn-secondary" id="btn-disconnect">🔄 Criar Nova Sala</button>
+            </div>
         </div>
 
             <!-- Status de conexão -->
-            <div id="connection-status" class="status-disconnected">🔴 Offline Mode</div>
-            <button class="btn-danger hidden" id="btn-disconnect">❌ Desconectar</button>
+            <div id="connection-status" class="status-disconnected">🟡 Conectando...</div>
             </div>
 
             <!-- Settings Tab Content -->

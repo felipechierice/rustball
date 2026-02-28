@@ -4,6 +4,7 @@
 //! - Conexão com servidor de sinalização
 //! - Estabelecimento de conexão P2P via WebRTC
 //! - Integração do socket com a sessão GGRS
+//! - Suporte a "late join" (jogadores entrando em partidas em andamento)
 
 use crate::game_state::{advance_frame_with_script, FrameInput, GameState};
 use crate::physics::{FieldWalls, GameInput};
@@ -38,11 +39,15 @@ pub enum ConnectionState {
     Disconnected,
     /// Conectando ao servidor de sinalização
     Connecting,
-    /// Aguardando peer
+    /// Aguardando peer (host roda o jogo sozinho)
     WaitingForPeer,
     /// Estabelecendo conexão P2P
     EstablishingP2P,
-    /// Sincronizando com peer
+    /// Host enviando estado do jogo para o peer (late join sync)
+    SendingGameState,
+    /// Peer recebendo estado do jogo do host (late join sync)
+    ReceivingGameState,
+    /// Sincronizando com peer (GGRS handshake)
     Synchronizing,
     /// Conectado e jogando
     Connected,
@@ -100,6 +105,15 @@ pub struct NetworkManager {
     /// Se somos o "host" (player 0)
     is_host: bool,
     
+    /// PeerId do peer remoto (para enviar mensagens)
+    remote_peer_id: Option<PeerId>,
+    
+    /// Buffer para receber estado do jogo (late join)
+    pending_game_state: Option<Vec<u8>>,
+    
+    /// Se já enviamos o estado do jogo para o peer
+    game_state_sent: bool,
+    
     // TODO: Remover configs hardcoded - usar Entity properties
     // player_config: PlayerConfig,
     // ball_config: BallConfig,
@@ -144,6 +158,9 @@ impl NetworkManager {
             error_message: None,
             _num_players: 2, // Deprecado
             is_host: false,
+            remote_peer_id: None,
+            pending_game_state: None,
+            game_state_sent: false,
             field_width,
             field_height,
             local_username: String::from("Player"),
@@ -263,13 +280,108 @@ impl NetworkManager {
                     let local_id = socket.id().expect("Should have local ID");
                     let remote_id = connected_peers[0];
                     self.is_host = local_id < remote_id;
+                    self.remote_peer_id = Some(remote_id);
                     
-                    // Inicia sessão GGRS
-                    if let Err(e) = self.start_session(connected_peers) {
-                        self.state = ConnectionState::Error;
-                        self.error_message = Some(format!("Failed to start session: {:?}", e));
+                    log(&format!("Peer conectado! is_host={}", self.is_host));
+                    
+                    // Passa para a fase de sincronização de estado
+                    if self.is_host {
+                        // HOST: Adiciona o jogador 2 (peer) antes de enviar o estado
+                        self.spawn_player_for_peer();
+                        
+                        self.state = ConnectionState::SendingGameState;
+                        self.game_state_sent = false;
                     } else {
-                        self.state = ConnectionState::Synchronizing;
+                        self.state = ConnectionState::ReceivingGameState;
+                        self.pending_game_state = None;
+                    }
+                }
+            }
+            ConnectionState::SendingGameState => {
+                // Host envia o estado atual do jogo para o peer
+                if !self.game_state_sent {
+                    if let Some(remote_id) = self.remote_peer_id {
+                        // Log de debug: verificar entidades antes de enviar
+                        log(&format!("DEBUG: Estado antes de enviar - {} entidades:", 
+                            self.game_state.entities.len()));
+                        for (i, e) in self.game_state.entities.iter().enumerate() {
+                            log(&format!("  Entity {}: id={}, pos=({:.1},{:.1}), controller={:?}, color={:#X}", 
+                                i, e.id, e.pos.x, e.pos.y, e.controller_id, e.color));
+                        }
+                        
+                        let state_bytes = self.game_state.serialize();
+                        
+                        // Protocolo: [MSG_TYPE:1][TICK:4][STATE_LEN:4][STATE:...]
+                        let mut message = Vec::with_capacity(9 + state_bytes.len());
+                        message.push(0x01); // MSG_TYPE: GameState sync
+                        message.extend_from_slice(&(self.game_state.tick as u32).to_le_bytes());
+                        message.extend_from_slice(&(state_bytes.len() as u32).to_le_bytes());
+                        message.extend_from_slice(&state_bytes);
+                        
+                        // Envia via canal confiável do Matchbox
+                        socket.send(message.into_boxed_slice(), remote_id);
+                        log(&format!("Host enviou estado do jogo (tick={}, {} bytes)", 
+                            self.game_state.tick, state_bytes.len()));
+                        
+                        self.game_state_sent = true;
+                    }
+                }
+                
+                // Aguarda confirmação do peer (ou timeout)
+                // Por simplicidade, vamos direto para iniciar sessão após enviar
+                // O peer vai receber e aplicar antes de iniciar sua sessão
+                for (peer_id, message) in socket.receive() {
+                    if message.len() >= 1 && message[0] == 0x02 {
+                        // MSG_TYPE: ACK do peer
+                        log("Host recebeu ACK do peer, iniciando GGRS...");
+                        
+                        // Inicia sessão GGRS
+                        if let Err(e) = self.start_session(vec![peer_id]) {
+                            self.state = ConnectionState::Error;
+                            self.error_message = Some(format!("Failed to start session: {:?}", e));
+                        } else {
+                            self.state = ConnectionState::Synchronizing;
+                        }
+                        return self.state;
+                    }
+                }
+            }
+            ConnectionState::ReceivingGameState => {
+                // Peer aguarda receber o estado do jogo do host
+                for (peer_id, message) in socket.receive() {
+                    if message.len() >= 9 && message[0] == 0x01 {
+                        // MSG_TYPE: GameState sync
+                        let tick = u32::from_le_bytes([message[1], message[2], message[3], message[4]]);
+                        let state_len = u32::from_le_bytes([message[5], message[6], message[7], message[8]]) as usize;
+                        
+                        if message.len() >= 9 + state_len {
+                            let state_bytes = &message[9..9 + state_len];
+                            self.game_state = GameState::deserialize(state_bytes);
+                            
+                            log(&format!("Peer recebeu estado do jogo (tick={}, {} bytes)", 
+                                tick, state_len));
+                            
+                            // Log de debug: verificar entidades recebidas
+                            log(&format!("DEBUG: Estado recebido - {} entidades:", 
+                                self.game_state.entities.len()));
+                            for (i, e) in self.game_state.entities.iter().enumerate() {
+                                log(&format!("  Entity {}: id={}, pos=({:.1},{:.1}), controller={:?}, color={:#X}", 
+                                    i, e.id, e.pos.x, e.pos.y, e.controller_id, e.color));
+                            }
+                            
+                            // Envia ACK para o host
+                            let ack = vec![0x02u8]; // MSG_TYPE: ACK
+                            socket.send(ack.into_boxed_slice(), peer_id);
+                            
+                            // Inicia sessão GGRS
+                            if let Err(e) = self.start_session(vec![peer_id]) {
+                                self.state = ConnectionState::Error;
+                                self.error_message = Some(format!("Failed to start session: {:?}", e));
+                            } else {
+                                self.state = ConnectionState::Synchronizing;
+                            }
+                            return self.state;
+                        }
                     }
                 }
             }
@@ -340,7 +452,8 @@ impl NetworkManager {
         let session = builder.start_p2p_session(socket)?;
 
         self.session = Some(session);
-        self.game_state = GameState::new(); // Usa o default que cria entidades de teste
+        // NÃO resetar game_state aqui! O estado já foi sincronizado via late join
+        // self.game_state = GameState::new(); // REMOVIDO - mantém estado transferido
 
         Ok(())
     }
@@ -473,6 +586,37 @@ impl NetworkManager {
     pub fn error_message(&self) -> Option<&str> {
         self.error_message.as_deref()
     }
+    
+    /// Spawna o jogador para o peer que está conectando (late join)
+    /// O host chama isso quando um peer conecta para adicionar o P2 ao estado
+    fn spawn_player_for_peer(&mut self) {
+        use crate::entity::Entity;
+        use crate::math::Vec2;
+        use crate::physics::collision_groups::{C_ALL, C_GROUP_1};
+        
+        // Verifica se P2 já existe
+        let p2_exists = self.game_state.entities.iter().any(|e| e.controller_id == Some(1));
+        
+        if !p2_exists {
+            // Cria Player 2 (azul, lado direito)
+            let mut player2 = Entity::new_dynamic(
+                1,                          // id
+                Vec2::new(640.0, 200.0),    // posição inicial lado direito
+                15.0,                        // radius
+                1.0,                         // mass
+                C_GROUP_1,                   // collision group (players)
+                C_ALL,                       // collision mask (colide com tudo)
+            );
+            player2.set_controller(1);       // Controlado pelo player 2
+            player2.set_color(0x3333FFFF);   // Azul
+            
+            self.game_state.entities.push(player2);
+            log(&format!("Host spawnou Player 2 para o peer (total entities: {})", 
+                self.game_state.entities.len()));
+        } else {
+            log("Player 2 já existe, não precisa spawnar");
+        }
+    }
 
     /// Desconecta da sessão
     pub fn disconnect(&mut self) {
@@ -482,6 +626,9 @@ impl NetworkManager {
         self.local_handle = None;
         self.peer_handles.clear();
         self.error_message = None;
+        self.remote_peer_id = None;
+        self.pending_game_state = None;
+        self.game_state_sent = false;
     }
     
     /// Retorna o ping (RTT) em milissegundos para o peer remoto
@@ -497,11 +644,11 @@ impl NetworkManager {
             Ok(stats) => {
                 // O GGRS retorna ping em microssegundos, convertemos para ms
                 let ping_ms = stats.ping / 1000;
-                log(&format!("Ping obtido: {}ms (raw: {}μs)", ping_ms, stats.ping));
+                // log(&format!("Ping obtido: {}ms (raw: {}μs)", ping_ms, stats.ping));
                 Some(ping_ms)
             },
             Err(e) => {
-                log(&format!("Erro ao obter ping: {:?}", e));
+                // log(&format!("Erro ao obter ping: {:?}", e));
                 None
             }
         }
@@ -528,7 +675,6 @@ impl NetworkManager {
     }
     
     /// Atualiza as configurações do jogo (chamado quando um stadium é carregado)
-    /// TODO: Refatorar para receber propriedades genéricas de entidades do mapa
     pub fn update_game_config(
         &mut self,
         walls: FieldWalls,
@@ -538,8 +684,14 @@ impl NetworkManager {
         self.walls = walls.clone();
         
         // Recria o estado do jogo com as novas paredes
-        self.game_state = GameState::new(); // Usa defaults
+        self.game_state = GameState::new();
         self.game_state.field = walls;
+    }
+    
+    /// Sincroniza o estado do jogo do modo offline para o modo online
+    /// Deve ser chamado antes de conectar para garantir que as entidades existam
+    pub fn sync_game_state(&mut self, state: &GameState) {
+        self.game_state = state.clone();
     }
 }
 

@@ -34,12 +34,19 @@ mod integration_tests {
 
     #[test]
     fn test_full_game_simulation() {
-        let mut state = GameState::new_test_soccer();
-        let mut inputs = FrameInput::new();
+        let mut state = GameState::new();
         
-        // Simula entidade 0 (controlador 0) indo para a direita
+        // Cria entidades genéricas controláveis
+        let mut e1 = Entity::new_dynamic(0, Vec2::new(200.0, 200.0), 15.0, 1.0, 1 << 0, 0xFFFFFFFF);
+        e1.set_controller(0).set_physics(0.5, 0.96, 5.0, 0.1);
+        state.add_entity(e1);
+        
+        let mut e2 = Entity::new_dynamic(1, Vec2::new(640.0, 200.0), 15.0, 1.0, 1 << 1, 0xFFFFFFFF);
+        e2.set_controller(1).set_physics(0.5, 0.96, 5.0, 0.1);
+        state.add_entity(e2);
+        
+        let mut inputs = FrameInput::new();
         inputs.set_input(0, GameInput::new(GameInput::RIGHT));
-        // Simula entidade 1 (controlador 1) indo para a esquerda
         inputs.set_input(1, GameInput::new(GameInput::LEFT));
         
         let initial_pos_0 = state.entities[0].pos.x;
@@ -57,7 +64,12 @@ mod integration_tests {
 
     #[test]
     fn test_future_simulation_consistency() {
-        let initial_state = GameState::new_test_soccer();
+        let mut initial_state = GameState::new();
+        
+        // Adiciona uma entidade genérica para teste
+        let e = Entity::new_dynamic(0, Vec2::new(100.0, 100.0), 10.0, 1.0, 1 << 0, 0xFFFFFFFF);
+        initial_state.add_entity(e);
+        
         let inputs = FrameInput::new();
         
         // Simula 10 frames no futuro de duas formas:
@@ -76,11 +88,16 @@ mod integration_tests {
 
     #[test]
     fn test_serialization_roundtrip() {
-        let mut state = GameState::new_test_soccer();
-        let mut inputs = FrameInput::new();
+        let mut state = GameState::new();
         
-        // Faz algumas modificações
+        // Adiciona entidades genéricas
+        let mut e = Entity::new_dynamic(0, Vec2::new(100.0, 100.0), 10.0, 1.0, 1 << 0, 0xFFFFFFFF);
+        e.set_controller(0).set_physics(0.5, 0.96, 5.0, 0.1);
+        state.add_entity(e);
+        
+        let mut inputs = FrameInput::new();
         inputs.set_input(0, GameInput::new(GameInput::RIGHT | GameInput::BTN_1));
+        
         for _ in 0..50 {
             advance_frame(&mut state, &inputs);
         }
@@ -88,7 +105,6 @@ mod integration_tests {
         // Serializa e deserializa
         let bytes = state.serialize();
         let mut restored = GameState::deserialize(&bytes);
-        // Restaura o field que não é serializado
         restored.field = state.field.clone();
         
         // Deve ser idêntico
@@ -97,16 +113,24 @@ mod integration_tests {
 
     #[test]
     fn test_entity_system() {
-        let state = GameState::new_test_soccer();
+        let mut state = GameState::new();
         
-        // Deve ter 3 entidades: 2 jogadores + 1 bola
+        // Adiciona entidades genéricas
+        let mut e1 = Entity::new_dynamic(0, Vec2::new(0.0, 0.0), 10.0, 1.0, 1 << 0, 0xFFFFFFFF);
+        e1.set_controller(0);
+        state.add_entity(e1);
+        
+        let mut e2 = Entity::new_dynamic(1, Vec2::new(0.0, 0.0), 10.0, 1.0, 1 << 1, 0xFFFFFFFF);
+        e2.set_controller(1);
+        state.add_entity(e2);
+        
+        let e3 = Entity::new_dynamic(2, Vec2::new(0.0, 0.0), 10.0, 1.0, 1 << 2, 0xFFFFFFFF);
+        state.add_entity(e3);
+        
+        // Verifica estrutura
         assert_eq!(state.entities.len(), 3);
-        
-        // Primeiras duas devem ter controladores
         assert_eq!(state.entities[0].controller_id, Some(0));
         assert_eq!(state.entities[1].controller_id, Some(1));
-        
-        // Terceira não deve ter (é a bola)
         assert_eq!(state.entities[2].controller_id, None);
     }
     
