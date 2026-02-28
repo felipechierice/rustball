@@ -3,9 +3,9 @@
 //! Este módulo expõe a API para o frontend JavaScript renderizar o jogo
 //! e gerenciar as conexões de rede.
 
-use crate::game_state::{advance_frame, simulate_future, FrameInput, GameState};
+use crate::game_state::{advance_frame_with_script, simulate_future_with_script, FrameInput, GameState};
 use crate::network::{ConnectionState, NetworkManager};
-use crate::physics::{BallConfig, FieldWalls, PlayerConfig, PlayerInput};
+use crate::physics::{FieldWalls, GameInput};
 use crate::stadium::{BakedStadium, RenderShape, Stadium};
 
 use wasm_bindgen::prelude::*;
@@ -25,14 +25,15 @@ pub struct RustballGame {
     /// Paredes do campo (colisores físicos)
     walls: FieldWalls,
     
-    /// Configuração do jogador
-    player_config: PlayerConfig,
-    
-    /// Configuração da bola
-    ball_config: BallConfig,
+    // TODO: Refatorar para usar propriedades de entidades genéricas
+    // player_config: PlayerConfig,
+    // ball_config: BallConfig,
     
     /// Estádio carregado (para dados visuais)
     stadium: Option<BakedStadium>,
+    
+    /// Script de lógica do jogo (Rhai)
+    game_script: Option<String>,
     
     /// Gerenciador de rede
     network: NetworkManager,
@@ -68,16 +69,15 @@ impl RustballGame {
         #[cfg(feature = "console_error_panic_hook")]
         console_error_panic_hook::set_once();
         
-        let player_config = PlayerConfig::default();
-        let ball_config = BallConfig::default();
         let walls = FieldWalls::new();
         
         Self {
-            game_state: GameState::new(1, &player_config, &ball_config, 840.0, 400.0),
+            game_state: GameState::new(),
             walls,
-            player_config,
-            ball_config,
+            // player_config,
+            // ball_config,
             stadium: None,
+            game_script: None,
             network: NetworkManager::new(),
             local_input: 0,
             extrapolation_ms: 50.0,
@@ -100,31 +100,50 @@ impl RustballGame {
         
         let baked = stadium.bake();
         
-        // Atualiza configurações
-        self.player_config = baked.player_config;
-        self.ball_config = baked.ball_config;
+        // Atualiza paredes físicas
         self.walls = baked.physics_colliders.clone();
         
-        // Recria estado do jogo com novas configurações
-        self.game_state = GameState::new(
-            1, // Offline = 1 jogador
-            &self.player_config,
-            &self.ball_config,
-            baked.width,
-            baked.height,
-        );
+        // Recria estado do jogo
+        self.game_state = GameState::new();
         
         // IMPORTANTE: Atualiza também o NetworkManager para que o modo online
-        // use as mesmas paredes/configurações do stadium carregado
-        self.network.update_game_config(
-            baked.physics_colliders.clone(),
-            baked.player_config,
-            baked.ball_config,
-        );
+        // use as mesmas paredes do stadium carregado
+        self.network.update_game_config(baked.physics_colliders.clone());
         
         self.stadium = Some(baked);
         
         Ok(())
+    }
+    
+    /// Carrega um script de lógica do jogo (Rhai)
+    /// 
+    /// O script será executado a cada frame dentro do `advance_frame`.
+    /// Permite implementar regras customizadas (futebol, hockey, etc.)
+    #[wasm_bindgen]
+    pub fn load_game_script(&mut self, script: &str) -> Result<(), JsValue> {
+        // Valida o script tentando criar um engine e executar uma vez
+        let mut engine = crate::scripting::ScriptEngine::new()
+            .map_err(|e| JsValue::from_str(&format!("Failed to create script engine: {}", e)))?;
+        
+        // Teste de sintaxe/compilação (executa com estado atual)
+        let inputs = FrameInput::new();
+        engine.on_tick(&mut self.game_state, &inputs, script)
+            .map_err(|e| JsValue::from_str(&format!("Script error: {}", e)))?;
+        
+        self.game_script = Some(script.to_string());
+        
+        // Também passa para o NetworkManager para modo online
+        self.network.set_game_script(script.to_string());
+        
+        web_sys::console::log_1(&format!("✅ Game script loaded ({} bytes)", script.len()).into());
+        
+        Ok(())
+    }
+    
+    /// Retorna o script de jogo atual (se houver)
+    #[wasm_bindgen]
+    pub fn get_game_script(&self) -> Option<String> {
+        self.game_script.clone()
     }
     
     /// Retorna as formas visuais do estádio como JSON
@@ -139,7 +158,7 @@ impl RustballGame {
                 goal_width: stadium.goal_width,
                 goal_height: stadium.goal_height,
                 bg_color: stadium.bg_color.clone(),
-                ball_color: rgba_to_hex(&stadium.ball_config.color),
+                ball_color: "#ffffff".to_string(),
                 shapes: stadium.render_shapes.clone(),
             }).unwrap_or(JsValue::NULL)
         } else {
@@ -221,10 +240,7 @@ impl RustballGame {
             username.chars().take(20).collect()
         };
         
-        // Atualiza o jogador local (índice 0 no modo offline)
-        if !self.game_state.players.is_empty() {
-            self.game_state.players[0].username = username.clone();
-        }
+        // TODO: Atualizar username das entidades no futuro se necessário
         
         // Atualiza também no network manager para multiplayer
         self.network.set_local_username(username);
@@ -276,13 +292,11 @@ impl RustballGame {
         self.input_buffer_index = (self.input_buffer_index + 1) % buffer_size;
         
         let mut frame_input = FrameInput::new();
-        frame_input.set_input(0, PlayerInput::new(delayed_input));
-        advance_frame(
+        frame_input.set_input(0, GameInput::new(delayed_input));
+        advance_frame_with_script(
             &mut self.game_state,
             &frame_input,
-            &self.walls,
-            &self.player_config,
-            &self.ball_config,
+            self.game_script.as_deref(),
         );
     }
 
@@ -372,15 +386,13 @@ impl RustballGame {
             if self.offline_mode {
                 // Modo offline: extrapola usando o input atual
                 let mut future_input = FrameInput::new();
-                future_input.set_input(0, PlayerInput::new(self.local_input));
+                future_input.set_input(0, GameInput::new(self.local_input));
                 
-                simulate_future(
+                simulate_future_with_script(
                     state,
                     &future_input,
-                    &self.walls,
-                    &self.player_config,
-                    &self.ball_config,
                     frames_ahead,
+                    self.game_script.as_deref(),
                 )
             } else {
                 // Modo online: extrapola usando inputs de todos os jogadores
@@ -388,26 +400,24 @@ impl RustballGame {
                 
                 // Sobrescreve apenas o input do jogador local (que é tempo-real)
                 if let Some(local_handle) = self.network.local_player_handle() {
-                    future_input.set_input(local_handle, PlayerInput::new(self.local_input));
+                    future_input.set_input(local_handle, GameInput::new(self.local_input));
                 } else {
                     // Fallback caso não tenha handle ainda (ex: Player 0)
-                    future_input.set_input(0, PlayerInput::new(self.local_input));
+                    future_input.set_input(0, GameInput::new(self.local_input));
                 }
                 
-                simulate_future(
+                simulate_future_with_script(
                     state,
                     &future_input,
-                    &self.walls,
-                    &self.player_config,
-                    &self.ball_config,
                     frames_ahead,
+                    self.game_script.as_deref(),
                 )
             }
         } else {
             state.clone()
         };
         
-        RenderState::from_game_state(&display_state, &self.player_config)
+        RenderState::from_game_state(&display_state)
     }
 
     /// Retorna o tick atual
@@ -420,15 +430,10 @@ impl RustballGame {
         }
     }
 
-    /// Retorna o placar como string "red-blue"
+    /// Retorna o placar como string "0-0" (removido - use entidades para lógica de jogo)
     #[wasm_bindgen]
     pub fn score(&self) -> String {
-        let state = if self.offline_mode {
-            &self.game_state
-        } else {
-            self.network.game_state()
-        };
-        format!("{}-{}", state.score.red, state.score.blue)
+        "0-0".to_string()
     }
 
     /// Constantes do campo para o renderer (dinâmicas via stadium)
@@ -444,18 +449,18 @@ impl RustballGame {
 
     #[wasm_bindgen]
     pub fn goal_width(&self) -> f32 {
-        self.walls.goal_width
+        10.0 // Valor padrão (propriedade de entidade agora)
     }
 
     #[wasm_bindgen]
     pub fn goal_height(&self) -> f32 {
-        self.walls.goal_height
+        140.0 // Valor padrão (propriedade de entidade agora)
     }
     
-    /// Retorna o raio de chute configurado
+    /// Retorna o raio de chute configurado (removido - propriedade de entidade agora)
     #[wasm_bindgen]
     pub fn kick_radius(&self) -> f32 {
-        self.player_config.kick_radius
+        40.0 // Valor padrão
     }
 
     /// Retorna o índice do jogador local
@@ -515,13 +520,7 @@ impl RustballGame {
     #[wasm_bindgen]
     pub fn reset(&mut self) {
         if self.offline_mode {
-            self.game_state = GameState::new(
-                1, // 1 jogador no offline
-                &self.player_config,
-                &self.ball_config,
-                self.walls.field_width,
-                self.walls.field_height,
-            );
+            self.game_state = GameState::new();
         }
     }
 }
@@ -554,143 +553,88 @@ fn rgba_to_hex(rgba: &[f32; 4]) -> String {
 }
 
 /// Estado para renderização (exportado para JS)
+/// Usa Struct of Arrays (SOA) para performance
 #[wasm_bindgen]
 pub struct RenderState {
-    /// Posições dos jogadores (flat array: [x0, y0, x1, y1, ...])
-    player_positions: Vec<f32>,
+    /// IDs das entidades
+    ids: Vec<u32>,
     
-    /// Raios dos jogadores
-    player_radii: Vec<f32>,
+    /// Posições (flat array: [x0, y0, x1, y1, ...])
+    positions: Vec<f32>,
     
-    /// Times dos jogadores (0 = red, 1 = blue)
-    player_teams: Vec<u8>,
+    /// Raios
+    radii: Vec<f32>,
     
-    /// Estados de chute dos jogadores (se o chute está pronto/carregado)
-    player_kick_ready: Vec<bool>,
-    
-    /// Usernames dos jogadores (concatenados com separador '\0')
-    player_usernames: String,
-    
-    /// Posição da bola
-    ball_x: f32,
-    ball_y: f32,
-    ball_radius: f32,
-    
-    /// Placar
-    score_red: u8,
-    score_blue: u8,
+    /// Cores (formato u32 ARGB: 0xAARRGGBB)
+    colors: Vec<u32>,
     
     /// Tick atual
     tick: u32,
-    
-    /// Raio de chute configurado
-    kick_radius: f32,
 }
 
 impl RenderState {
-    /// Cria um RenderState a partir do GameState (uso interno)
-    pub fn from_game_state(state: &GameState, player_config: &PlayerConfig) -> Self {
-        let mut player_positions = Vec::with_capacity(state.players.len() * 2);
-        let mut player_radii = Vec::with_capacity(state.players.len());
-        let mut player_teams = Vec::with_capacity(state.players.len());
-        let mut player_kick_ready = Vec::with_capacity(state.players.len());
-        let mut usernames = Vec::with_capacity(state.players.len());
+    /// Cria um RenderState a partir do GameState
+    pub fn from_game_state(state: &GameState) -> Self {
+        let count = state.entities.len();
+        let mut ids = Vec::with_capacity(count);
+        let mut positions = Vec::with_capacity(count * 2);
+        let mut radii = Vec::with_capacity(count);
+        let mut colors = Vec::with_capacity(count);
         
-        for player in &state.players {
-            player_positions.push(player.pos.x);
-            player_positions.push(player.pos.y);
-            player_radii.push(player.radius);
-            player_teams.push(player.team);
-            player_kick_ready.push(player.kick_ready);
-            usernames.push(player.username.clone());
+        for entity in &state.entities {
+            ids.push(entity.id);
+            positions.push(entity.pos.x);
+            positions.push(entity.pos.y);
+            radii.push(entity.radius);
+            colors.push(entity.color);
         }
         
-        // Concatena usernames com separador nulo
-        let player_usernames = usernames.join("\0");
-        
         Self {
-            player_positions,
-            player_radii,
-            player_teams,
-            player_kick_ready,
-            player_usernames,
-            ball_x: state.ball.pos.x,
-            ball_y: state.ball.pos.y,
-            ball_radius: state.ball.radius,
-            score_red: state.score.red,
-            score_blue: state.score.blue,
+            ids,
+            positions,
+            radii,
+            colors,
             tick: state.tick,
-            kick_radius: player_config.kick_radius,
         }
     }
 }
 
 #[wasm_bindgen]
 impl RenderState {
-    /// Número de jogadores
+    /// Número de entidades
     #[wasm_bindgen]
-    pub fn player_count(&self) -> usize {
-        self.player_teams.len()
+    pub fn entity_count(&self) -> usize {
+        self.ids.len()
     }
 
-    /// Posição X do jogador i
+    /// ID da entidade i
     #[wasm_bindgen]
-    pub fn player_x(&self, i: usize) -> f32 {
-        self.player_positions.get(i * 2).copied().unwrap_or(0.0)
+    pub fn entity_id(&self, i: usize) -> u32 {
+        self.ids.get(i).copied().unwrap_or(0)
     }
 
-    /// Posição Y do jogador i
+    /// Posição X da entidade i
     #[wasm_bindgen]
-    pub fn player_y(&self, i: usize) -> f32 {
-        self.player_positions.get(i * 2 + 1).copied().unwrap_or(0.0)
+    pub fn entity_x(&self, i: usize) -> f32 {
+        self.positions.get(i * 2).copied().unwrap_or(0.0)
     }
 
-    /// Raio do jogador i
+    /// Posição Y da entidade i
     #[wasm_bindgen]
-    pub fn player_radius(&self, i: usize) -> f32 {
-        self.player_radii.get(i).copied().unwrap_or(15.0)
+    pub fn entity_y(&self, i: usize) -> f32 {
+        self.positions.get(i * 2 + 1).copied().unwrap_or(0.0)
     }
 
-    /// Time do jogador i (0 = red, 1 = blue)
+    /// Raio da entidade i
     #[wasm_bindgen]
-    pub fn player_team(&self, i: usize) -> u8 {
-        self.player_teams.get(i).copied().unwrap_or(0)
+    pub fn entity_radius(&self, i: usize) -> f32 {
+        self.radii.get(i).copied().unwrap_or(15.0)
     }
 
-    /// Verifica se o chute do jogador i está pronto/carregado
+    /// Cor da entidade i (formato u32 ARGB)
     #[wasm_bindgen]
-    pub fn player_holding_kick(&self, i: usize) -> bool {
-        self.player_kick_ready.get(i).copied().unwrap_or(false)
-    }
-
-    /// Posição X da bola
-    #[wasm_bindgen]
-    pub fn ball_x(&self) -> f32 {
-        self.ball_x
-    }
-
-    /// Posição Y da bola
-    #[wasm_bindgen]
-    pub fn ball_y(&self) -> f32 {
-        self.ball_y
-    }
-
-    /// Raio da bola
-    #[wasm_bindgen]
-    pub fn ball_radius(&self) -> f32 {
-        self.ball_radius
-    }
-
-    /// Placar time vermelho
-    #[wasm_bindgen]
-    pub fn score_red(&self) -> u8 {
-        self.score_red
-    }
-
-    /// Placar time azul
-    #[wasm_bindgen]
-    pub fn score_blue(&self) -> u8 {
-        self.score_blue
+    pub fn entity_color(&self, i: usize) -> u32 {
+        self.colors.get(i).copied().unwrap_or(0xFFFFFFFF)
     }
 
     /// Tick atual
@@ -698,48 +642,68 @@ impl RenderState {
     pub fn tick(&self) -> u32 {
         self.tick
     }
+
+    // Getters para acesso direto aos arrays (mais eficiente para JS)
     
-    /// Raio de chute configurado
-    #[wasm_bindgen]
-    pub fn kick_radius(&self) -> f32 {
-        self.kick_radius
+    /// Array de IDs (somente leitura)
+    #[wasm_bindgen(getter)]
+    pub fn ids(&self) -> Vec<u32> {
+        self.ids.clone()
     }
-    
-    /// Retorna o username do jogador i
-    #[wasm_bindgen]
-    pub fn player_username(&self, i: usize) -> String {
-        self.player_usernames
-            .split('\0')
-            .nth(i)
-            .unwrap_or("Player")
-            .to_string()
+
+    /// Array de posições [x, y, x, y, ...]
+    #[wasm_bindgen(getter)]
+    pub fn positions(&self) -> Vec<f32> {
+        self.positions.clone()
+    }
+
+    /// Array de raios
+    #[wasm_bindgen(getter)]
+    pub fn radii(&self) -> Vec<f32> {
+        self.radii.clone()
+    }
+
+    /// Array de cores
+    #[wasm_bindgen(getter)]
+    pub fn colors(&self) -> Vec<u32> {
+        self.colors.clone()
     }
 }
 
 /// Constantes de input exportadas para JS
 #[wasm_bindgen]
 pub fn input_up() -> u8 {
-    PlayerInput::UP
+    GameInput::UP
 }
 
 #[wasm_bindgen]
 pub fn input_down() -> u8 {
-    PlayerInput::DOWN
+    GameInput::DOWN
 }
 
 #[wasm_bindgen]
 pub fn input_left() -> u8 {
-    PlayerInput::LEFT
+    GameInput::LEFT
 }
 
 #[wasm_bindgen]
 pub fn input_right() -> u8 {
-    PlayerInput::RIGHT
+    GameInput::RIGHT
 }
 
 #[wasm_bindgen]
-pub fn input_kick() -> u8 {
-    PlayerInput::KICK
+pub fn input_btn1() -> u8 {
+    GameInput::BTN_1
+}
+
+#[wasm_bindgen]
+pub fn input_btn2() -> u8 {
+    GameInput::BTN_2
+}
+
+#[wasm_bindgen]
+pub fn input_btn3() -> u8 {
+    GameInput::BTN_3
 }
 
 /// Inicializa o módulo WASM

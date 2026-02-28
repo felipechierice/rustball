@@ -41,9 +41,14 @@ serde-wasm-bindgen = "0.6"
 # Random (seeded for determinism)
 rand = "0.8.5"
 rand_xoshiro = "0.6.0"
+getrandom = { version = "0.2", features = ["js"] }
 
 # Math determinística (sin/cos em WASM)
 libm = "0.2"
+
+# Scripting engine (Rhai 100% Rust para WASM)
+rhai = { version = "1.19", features = ["serde"] }
+ahash = "=0.8.11"
 
 # Error handling
 console_error_panic_hook = { version = "0.1.7", optional = true }

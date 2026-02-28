@@ -11,7 +11,7 @@
 
 use crate::math::Vec2;
 use crate::physics::{
-    collision_groups::*, BallConfig, CircleCollider, FieldWalls, PlayerConfig, Segment,
+    collision_groups::*, CircleCollider, FieldWalls, Segment,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -180,7 +180,7 @@ impl Default for PhysicsProperties {
     }
 }
 
-fn default_c_group() -> u32 { C_WALL }
+fn default_c_group() -> u32 { C_GROUP_4 } // Grupo 4 = paredes estáticas
 fn default_c_mask() -> u32 { C_ALL }
 fn default_bounciness() -> f32 { 0.7 }
 fn default_collision() -> bool { true }
@@ -284,10 +284,9 @@ pub struct BakedStadium {
     pub goal_height: f32,
     /// Cor de fundo
     pub bg_color: String,
-    /// Configuração da bola
-    pub ball_config: BallConfig,
-    /// Configuração do jogador
-    pub player_config: PlayerConfig,
+    // TODO: Refatorar para usar propriedades genéricas de entidades
+    // pub ball_config: BallConfig,
+    // pub player_config: PlayerConfig,
     /// Primitivas de colisão (segmentos + círculos)
     pub physics_colliders: FieldWalls,
     /// Formas originais para renderização (sem decomposição)
@@ -479,7 +478,9 @@ impl Stadium {
         let default_walls = self.create_default_walls();
         segments.extend(default_walls);
 
-        // Converte configurações
+        // TODO: Refatorar para extrair propriedades de entidades do JSON
+        // e criar Entity objects dinamicamente ao invés de usar configs hardcoded
+        /*
         let ball_config = BallConfig {
             radius: self.ball.radius,
             mass: self.ball.mass,
@@ -499,6 +500,7 @@ impl Stadium {
             kick_radius: self.player.kick_radius,
             kick_speed_factor: self.player.kick_speed_factor,
         };
+        */
 
         BakedStadium {
             name: self.name.clone(),
@@ -507,15 +509,13 @@ impl Stadium {
             goal_width: self.goal_width,
             goal_height: self.goal_height,
             bg_color: self.bg_color.clone(),
-            ball_config,
-            player_config,
+            // ball_config,
+            // player_config,
             physics_colliders: FieldWalls {
                 segments,
                 circles,
                 field_width: self.width,
                 field_height: self.height,
-                goal_width: self.goal_width,
-                goal_height: self.goal_height,
             },
             render_shapes,
         }
@@ -773,15 +773,15 @@ mod tests {
 
     #[test]
     fn test_collision_bitmask() {
-        // Testa que os bits estão corretos
-        assert_eq!(C_BALL, 1);
-        assert_eq!(C_RED, 2);
-        assert_eq!(C_BLUE, 4);
-        assert_eq!(C_WALL, 8);
-        assert_eq!(C_ALL, 255);
+        // Testa que os bits estão corretos (grupos genéricos)
+        assert_eq!(C_GROUP_1, 1);
+        assert_eq!(C_GROUP_2, 2);
+        assert_eq!(C_GROUP_3, 4);
+        assert_eq!(C_GROUP_4, 8);
+        assert_eq!(C_ALL, 0xFFFFFFFF);
 
         // Testa combinações
-        assert_eq!(C_BALL | C_RED, 3);
-        assert_eq!(C_WALL & C_ALL, C_WALL);
+        assert_eq!(C_GROUP_1 | C_GROUP_2, 3);
+        assert_eq!(C_GROUP_4 & C_ALL, C_GROUP_4);
     }
 }

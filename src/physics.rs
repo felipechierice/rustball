@@ -21,83 +21,33 @@ pub mod constants {
 
 /// Bitmasks de colisão para o sistema de filtros
 pub mod collision_groups {
-    /// Bola
-    pub const C_BALL: u32 = 1;
-    /// Time vermelho
-    pub const C_RED: u32 = 2;
-    /// Time azul
-    pub const C_BLUE: u32 = 4;
-    /// Paredes estáticas
-    pub const C_WALL: u32 = 8;
+    /// Grupo genérico 1
+    pub const C_GROUP_1: u32 = 1 << 0;
+    /// Grupo genérico 2
+    pub const C_GROUP_2: u32 = 1 << 1;
+    /// Grupo genérico 3
+    pub const C_GROUP_3: u32 = 1 << 2;
+    /// Grupo genérico 4 (paredes estáticas)
+    pub const C_GROUP_4: u32 = 1 << 3;
     /// Todos os grupos (máscara universal)
-    pub const C_ALL: u32 = 255;
+    pub const C_ALL: u32 = 0xFFFFFFFF;
 }
 
 use collision_groups::*;
 use constants::*;
 
-/// Configuração do jogador (carregada do JSON)
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct PlayerConfig {
-    pub radius: f32,
-    pub mass: f32,
-    pub acceleration: f32,
-    pub max_speed: f32,
-    pub damping: f32,
-    pub kick_strength: f32,
-    pub kick_radius: f32,
-    pub kick_speed_factor: f32,
-}
-
-impl Default for PlayerConfig {
-    fn default() -> Self {
-        Self {
-            radius: 15.0,
-            mass: 1.0,
-            acceleration: 0.1,
-            max_speed: 5.0,
-            damping: 0.96,
-            kick_strength: 5.0,
-            kick_radius: 28.0,
-            kick_speed_factor: 0.9,
-        }
-    }
-}
-
-/// Configuração da bola (carregada do JSON)
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct BallConfig {
-    pub radius: f32,
-    pub mass: f32,
-    pub damping: f32,
-    pub max_speed: f32,
-    pub bounciness: f32,
-    pub color: [f32; 4], // RGBA normalizado (usado no frontend)
-}
-
-impl Default for BallConfig {
-    fn default() -> Self {
-        Self {
-            radius: 10.0,
-            mass: 0.5,
-            damping: 0.99,
-            max_speed: 15.0,
-            bounciness: 0.5,
-            color: [1.0, 1.0, 1.0, 1.0], // Branco
-        }
-    }
-}
-
-/// Bitmask de inputs do jogador
+/// Bitmask de inputs genéricos (controles)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlayerInput(pub u8);
+pub struct GameInput(pub u8);
 
-impl PlayerInput {
-    pub const UP: u8 = 1 << 0;
-    pub const DOWN: u8 = 1 << 1;
-    pub const LEFT: u8 = 1 << 2;
-    pub const RIGHT: u8 = 1 << 3;
-    pub const KICK: u8 = 1 << 4;
+impl GameInput {
+    pub const BTN_1: u8 = 1 << 0;  // Botão de ação 1
+    pub const BTN_2: u8 = 1 << 1;  // Botão de ação 2
+    pub const BTN_3: u8 = 1 << 2;  // Botão de ação 3
+    pub const UP: u8 = 1 << 3;
+    pub const DOWN: u8 = 1 << 4;
+    pub const LEFT: u8 = 1 << 5;
+    pub const RIGHT: u8 = 1 << 6;
 
     #[inline]
     pub fn new(bits: u8) -> Self {
@@ -132,179 +82,17 @@ impl PlayerInput {
         dir
     }
 
+    /// Verifica se um botão específico está pressionado
     #[inline]
-    pub fn is_kicking(&self) -> bool {
-        self.is_pressed(Self::KICK)
+    pub fn is_button_pressed(&self, button: u8) -> bool {
+        self.is_pressed(button)
     }
 }
 
-/// Estado de um jogador
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Player {
-    pub pos: Vec2,
-    pub vel: Vec2,
-    pub radius: f32,
-    pub mass: f32,
-    pub team: u8, // 0 = time vermelho, 1 = time azul
-    pub is_holding_kick: bool, // Se está segurando a tecla de chute
-    pub kick_ready: bool, // Se o chute está "carregado" (pronto para disparar no contato)
-    /// Nome do jogador (username) - NÃO serializado para evitar desync
-    #[serde(skip, default = "default_username")]
-    pub username: String,
-    /// Grupo de colisão (quem eu sou)
-    pub c_group: u32,
-    /// Máscara de colisão (com quem eu colido)
-    pub c_mask: u32,
-}
 
-/// Função auxiliar para valor padrão do username na deserialização
-fn default_username() -> String {
-    String::from("Player")
-}
-
-impl Default for Player {
-    fn default() -> Self {
-        Self {
-            pos: Vec2::ZERO,
-            vel: Vec2::ZERO,
-            radius: 15.0,
-            mass: 1.0,
-            team: 0,
-            is_holding_kick: false,
-            kick_ready: false,
-            username: String::from("Player"),
-            c_group: C_RED,
-            c_mask: C_ALL,
-        }
-    }
-}
-
-impl Player {
-    pub fn new(pos: Vec2, team: u8, config: &PlayerConfig) -> Self {
-        let c_group = if team == 0 { C_RED } else { C_BLUE };
-        Self {
-            pos,
-            vel: Vec2::ZERO,
-            radius: config.radius,
-            mass: config.mass,
-            team,
-            is_holding_kick: false,
-            kick_ready: false,
-            username: String::from("Player"),
-            c_group,
-            c_mask: C_ALL,
-        }
-    }
-
-    /// Aplica input ao jogador
-    pub fn apply_input(&mut self, input: PlayerInput, config: &PlayerConfig) {
-        let dir = input.get_direction();
-        self.vel += dir * config.acceleration;
-        
-        // Limita velocidade máxima
-        // Se estiver segurando chute, aplica o fator de redução
-        let effective_max_speed = if input.is_kicking() {
-            config.max_speed * config.kick_speed_factor
-        } else {
-            config.max_speed
-        };
-        
-        let speed_sq = self.vel.length_squared();
-        let max_sq = effective_max_speed * effective_max_speed;
-        if speed_sq > max_sq {
-            self.vel = self.vel.normalize_with_length_sq(speed_sq) * effective_max_speed;
-        }
-    }
-
-    /// Atualiza estado do chute baseado no input
-    pub fn update_kick_state(&mut self, input: PlayerInput) {
-        let is_pressing_kick = input.is_kicking();
-        
-        if is_pressing_kick && !self.is_holding_kick {
-            // Acabou de pressionar a tecla: carrega o chute
-            self.kick_ready = true;
-        }
-        
-        self.is_holding_kick = is_pressing_kick;
-        
-        // Se soltou a tecla, descarrega o chute
-        if !is_pressing_kick {
-            self.kick_ready = false;
-        }
-    }
-
-    /// Atualiza posição e aplica damping
-    pub fn update(&mut self, config: &PlayerConfig) {
-        self.pos += self.vel;
-        self.vel *= config.damping;
-    }
-
-    /// Verifica se pode chutar (está segurando tecla e chute está carregado)
-    pub fn can_kick(&self) -> bool {
-        self.is_holding_kick && self.kick_ready
-    }
-}
-
-/// Estado da bola
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Ball {
-    pub pos: Vec2,
-    pub vel: Vec2,
-    pub radius: f32,
-    pub mass: f32,
-    /// Grupo de colisão (quem eu sou)
-    pub c_group: u32,
-    /// Máscara de colisão (com quem eu colido)
-    pub c_mask: u32,
-}
-
-impl Default for Ball {
-    fn default() -> Self {
-        Self {
-            pos: Vec2::new(420.0, 200.0),
-            vel: Vec2::ZERO,
-            radius: 10.0,
-            mass: 0.5,
-            c_group: C_BALL,
-            c_mask: C_ALL,
-        }
-    }
-}
-
-impl Ball {
-    pub fn new(pos: Vec2, config: &BallConfig) -> Self {
-        Self {
-            pos,
-            vel: Vec2::ZERO,
-            radius: config.radius,
-            mass: config.mass,
-            c_group: C_BALL,
-            c_mask: C_ALL,
-        }
-    }
-
-    /// Atualiza posição e aplica damping
-    pub fn update(&mut self, config: &BallConfig) {
-        self.pos += self.vel;
-        self.vel *= config.damping;
-        
-        // Limita velocidade máxima
-        let speed_sq = self.vel.length_squared();
-        let max_sq = config.max_speed * config.max_speed;
-        if speed_sq > max_sq {
-            self.vel = self.vel.normalize_with_length_sq(speed_sq) * config.max_speed;
-        }
-    }
-
-    /// Reseta a bola para o centro
-    pub fn reset(&mut self, field_width: f32, field_height: f32) {
-        self.pos = Vec2::new(field_width / 2.0, field_height / 2.0);
-        self.vel = Vec2::ZERO;
-    }
-}
 
 /// Segmento de linha para paredes
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Segment {
     pub start: Vec2,
     pub end: Vec2,
@@ -321,7 +109,7 @@ impl Segment {
         Self { 
             start, 
             end,
-            c_group: C_WALL,
+            c_group: C_GROUP_4, // Padrão: grupo de paredes
             c_mask: C_ALL,
             bounciness: 0.7,
         }
@@ -353,7 +141,7 @@ impl Segment {
 }
 
 /// Círculo estático para colisão (decorativo como postes de gol)
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CircleCollider {
     pub pos: Vec2,
     pub radius: f32,
@@ -370,7 +158,7 @@ impl CircleCollider {
         Self {
             pos,
             radius,
-            c_group: C_WALL,
+            c_group: C_GROUP_4, // Padrão: grupo de paredes
             c_mask: C_ALL,
             bounciness: 0.7,
         }
@@ -546,34 +334,36 @@ impl CollisionSystem {
     }
 }
 
-/// Paredes do campo (agora carregadas do Stadium)
-/// Esta estrutura é mantida para retrocompatibilidade e é usada quando não há Stadium carregado
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Estrutura genérica de paredes e colisores estáticos do campo.
+/// 
+/// Esta estrutura mantém geometria estática do mundo (paredes, bordas, etc).
+/// Simplificada para remover lógica específica de futebol.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldWalls {
     pub segments: Vec<Segment>,
     pub circles: Vec<CircleCollider>,
     pub field_width: f32,
     pub field_height: f32,
-    pub goal_width: f32,
-    pub goal_height: f32,
+}
+
+impl Default for FieldWalls {
+    fn default() -> Self {
+        Self::new() // Usa as dimensões padrão 840x400
+    }
 }
 
 impl FieldWalls {
-    /// Cria um campo padrão (usado quando não há Stadium carregado)
+    /// Cria um campo retangular fechado simples (arena genérica)
     pub fn new() -> Self {
-        Self::with_dimensions(840.0, 400.0, 10.0, 140.0)
+        Self::with_dimensions(840.0, 400.0)
     }
     
-    /// Cria um campo com dimensões customizadas
-    pub fn with_dimensions(field_width: f32, field_height: f32, goal_width: f32, goal_height: f32) -> Self {
+    /// Cria uma arena retangular fechada com dimensões customizadas
+    pub fn with_dimensions(field_width: f32, field_height: f32) -> Self {
         let mut segments = Vec::new();
         
         let w = field_width;
         let h = field_height;
-        let gw = goal_width;
-        let gh = goal_height;
-        let goal_y_start = (h - gh) / 2.0;
-        let goal_y_end = goal_y_start + gh;
 
         // Parede superior
         segments.push(Segment::new(Vec2::new(0.0, 0.0), Vec2::new(w, 0.0)));
@@ -581,79 +371,18 @@ impl FieldWalls {
         // Parede inferior
         segments.push(Segment::new(Vec2::new(0.0, h), Vec2::new(w, h)));
         
-        // Parede esquerda (com abertura para o gol)
-        segments.push(Segment::new(Vec2::new(0.0, 0.0), Vec2::new(0.0, goal_y_start)));
-        segments.push(Segment::new(Vec2::new(0.0, goal_y_end), Vec2::new(0.0, h)));
+        // Parede esquerda (completa)
+        segments.push(Segment::new(Vec2::new(0.0, 0.0), Vec2::new(0.0, h)));
         
-        // Gol esquerdo (fundo e lados)
-        segments.push(Segment::new(Vec2::new(-gw, goal_y_start), Vec2::new(-gw, goal_y_end)));
-        segments.push(Segment::new(Vec2::new(-gw, goal_y_start), Vec2::new(0.0, goal_y_start)));
-        segments.push(Segment::new(Vec2::new(-gw, goal_y_end), Vec2::new(0.0, goal_y_end)));
-        
-        // Parede direita (com abertura para o gol)
-        segments.push(Segment::new(Vec2::new(w, 0.0), Vec2::new(w, goal_y_start)));
-        segments.push(Segment::new(Vec2::new(w, goal_y_end), Vec2::new(w, h)));
-        
-        // Gol direito (fundo e lados)
-        segments.push(Segment::new(Vec2::new(w + gw, goal_y_start), Vec2::new(w + gw, goal_y_end)));
-        segments.push(Segment::new(Vec2::new(w, goal_y_start), Vec2::new(w + gw, goal_y_start)));
-        segments.push(Segment::new(Vec2::new(w, goal_y_end), Vec2::new(w + gw, goal_y_end)));
+        // Parede direita (completa)
+        segments.push(Segment::new(Vec2::new(w, 0.0), Vec2::new(w, h)));
 
         Self { 
             segments, 
             circles: Vec::new(),
             field_width,
             field_height,
-            goal_width,
-            goal_height,
         }
-    }
-    
-    /// Verifica se a bola está dentro de um dos gols
-    /// Retorna: 0 = sem gol, 1 = gol do time vermelho (bola no gol esquerdo), 2 = gol do time azul
-    pub fn check_goal(&self, ball_pos: Vec2) -> u8 {
-        let goal_y_start = (self.field_height - self.goal_height) / 2.0;
-        let goal_y_end = goal_y_start + self.goal_height;
-        
-        // Gol esquerdo (time azul marca)
-        if ball_pos.x < 0.0 && ball_pos.y > goal_y_start && ball_pos.y < goal_y_end {
-            return 2; // Time azul marcou
-        }
-        
-        // Gol direito (time vermelho marca)
-        if ball_pos.x > self.field_width && ball_pos.y > goal_y_start && ball_pos.y < goal_y_end {
-            return 1; // Time vermelho marcou
-        }
-        
-        0
-    }
-}
-
-/// Aplica chute do jogador na bola
-/// 
-/// Nova mecânica:
-/// - Jogador deve segurar tecla de chute para "carregar"
-/// - Quando a bola entra no raio de chute, o chute é executado
-/// - Após chutar, precisa soltar e pressionar novamente para chutar de novo
-pub fn apply_kick(player: &mut Player, ball: &mut Ball, config: &PlayerConfig) {
-    // Só chuta se o chute estiver carregado (segurando tecla + não chutou ainda)
-    if !player.can_kick() {
-        return;
-    }
-
-    let dist_sq = player.pos.distance_squared(ball.pos);
-    let kick_range = config.kick_radius;
-    let kick_range_sq = kick_range * kick_range;
-
-    if dist_sq <= kick_range_sq && dist_sq > 0.0 {
-        // Direção do chute: do jogador para a bola
-        let kick_dir = (ball.pos - player.pos).normalize();
-        
-        // Aplica força do chute
-        ball.vel += kick_dir * config.kick_strength;
-        
-        // Descarrega o chute (precisa soltar e pressionar de novo)
-        player.kick_ready = false;
     }
 }
 
@@ -662,12 +391,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_player_input() {
-        let input = PlayerInput::new(PlayerInput::UP | PlayerInput::RIGHT);
-        assert!(input.is_pressed(PlayerInput::UP));
-        assert!(input.is_pressed(PlayerInput::RIGHT));
-        assert!(!input.is_pressed(PlayerInput::DOWN));
-        assert!(!input.is_pressed(PlayerInput::KICK));
+    fn test_game_input() {
+        let input = GameInput::new(GameInput::UP | GameInput::RIGHT);
+        assert!(input.is_pressed(GameInput::UP));
+        assert!(input.is_pressed(GameInput::RIGHT));
+        assert!(!input.is_pressed(GameInput::DOWN));
+        assert!(!input.is_pressed(GameInput::BTN_1));
     }
 
     #[test]

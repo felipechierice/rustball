@@ -5,8 +5,8 @@
 //! - Estabelecimento de conexão P2P via WebRTC
 //! - Integração do socket com a sessão GGRS
 
-use crate::game_state::{advance_frame, FrameInput, GameState};
-use crate::physics::{BallConfig, FieldWalls, PlayerConfig, PlayerInput};
+use crate::game_state::{advance_frame_with_script, FrameInput, GameState};
+use crate::physics::{FieldWalls, GameInput};
 
 use std::collections::HashMap;
 
@@ -94,19 +94,17 @@ pub struct NetworkManager {
     /// Canal para receber mensagens de erro
     error_message: Option<String>,
     
-    /// Número de jogadores esperados
-    num_players: usize,
+    /// Número de jogadores esperados (deprecado, usar game_state.entities)
+    _num_players: usize,
     
     /// Se somos o "host" (player 0)
     is_host: bool,
     
-    /// Configuração do jogador
-    player_config: PlayerConfig,
+    // TODO: Remover configs hardcoded - usar Entity properties
+    // player_config: PlayerConfig,
+    // ball_config: BallConfig,
     
-    /// Configuração da bola
-    ball_config: BallConfig,
-    
-    /// Dimensões do campo
+    /// Dimensões do campo (deprecado, usar field.field_width/height)
     field_width: f32,
     field_height: f32,
     
@@ -118,6 +116,9 @@ pub struct NetworkManager {
     
     /// Input delay do GGRS (configurável pelo usuário)
     ggrs_input_delay: usize,
+    
+    /// Script de lógica do jogo (Rhai)
+    game_script: Option<String>,
 }
 
 impl Default for NetworkManager {
@@ -128,8 +129,6 @@ impl Default for NetworkManager {
 
 impl NetworkManager {
     pub fn new() -> Self {
-        let player_config = PlayerConfig::default();
-        let ball_config = BallConfig::default();
         let field_width = 840.0;
         let field_height = 400.0;
         
@@ -143,28 +142,40 @@ impl NetworkManager {
             walls: FieldWalls::new(),
             last_inputs: FrameInput::new(),
             error_message: None,
-            num_players: 2,
+            _num_players: 2, // Deprecado
             is_host: false,
-            player_config,
-            ball_config,
             field_width,
             field_height,
             local_username: String::from("Player"),
             net_stats: NetworkStats::default(),
             ggrs_input_delay: 0, // Sem delay adicional por padrão
+            game_script: None,
         }
+    }
+    
+    /// Define o script de lógica do jogo
+    pub fn set_game_script(&mut self, script: String) {
+        self.game_script = Some(script);
+    }
+    
+    /// Retorna o script de jogo atual
+    pub fn get_game_script(&self) -> Option<&String> {
+        self.game_script.as_ref()
     }
     
     /// Define o username do jogador local
     pub fn set_local_username(&mut self, username: String) {
         self.local_username = username.clone();
-        // Atualiza no game_state se já estivermos conectados
+        // TODO: Refatorar para usar sistema de entidades genéricas
+        // As entidades controláveis não têm mais campo "username" hardcoded
+        /*
         if let Some(handle) = self.local_handle {
             let idx = handle as usize;
-            if idx < self.game_state.players.len() {
-                self.game_state.players[idx].username = username;
+            if idx < self.game_state.entities.len() {
+                // Precisaríamos de um campo metadata ou custom_properties na Entity
             }
         }
+        */
     }
 
     /// Conecta ao servidor de sinalização
@@ -300,8 +311,11 @@ impl NetworkManager {
         // - input_delay: configurável pelo usuário (0 = mais responsivo, mais rollbacks)
         log(&format!("Iniciando sessão GGRS com input_delay={}", self.ggrs_input_delay));
         
+        // TODO: Calcular num_players dinamicamente de game_state.entities com controller_id
+        let num_players = 2; // Hardcoded por hora
+        
         let mut builder = SessionBuilder::<MatchboxGgrsConfig>::new()
-            .with_num_players(self.num_players)
+            .with_num_players(num_players)
             .with_max_prediction_window(12)
             .expect("Invalid prediction window")
             .with_fps(60)
@@ -326,13 +340,7 @@ impl NetworkManager {
         let session = builder.start_p2p_session(socket)?;
 
         self.session = Some(session);
-        self.game_state = GameState::new(
-            self.num_players,
-            &self.player_config,
-            &self.ball_config,
-            self.field_width,
-            self.field_height,
-        );
+        self.game_state = GameState::new(); // Usa o default que cria entidades de teste
 
         Ok(())
     }
@@ -380,21 +388,19 @@ impl NetworkManager {
                             for (player_idx, (input, status)) in inputs.iter().enumerate() {
                                 match status {
                                     InputStatus::Confirmed | InputStatus::Predicted => {
-                                        frame_input.set_input(player_idx, PlayerInput::new(*input));
+                                        frame_input.set_input(player_idx, GameInput::new(*input));
                                     }
                                     InputStatus::Disconnected => {
-                                        frame_input.set_input(player_idx, PlayerInput::default());
+                                        frame_input.set_input(player_idx, GameInput::default());
                                     }
                                 }
                             }
                             // Salva os últimos inputs para extrapolação visual
                             self.last_inputs = frame_input;
-                            advance_frame(
+                            advance_frame_with_script(
                                 &mut self.game_state,
                                 &frame_input,
-                                &self.walls,
-                                &self.player_config,
-                                &self.ball_config,
+                                self.game_script.as_deref(),
                             );
                         }
                     }
@@ -522,26 +528,18 @@ impl NetworkManager {
     }
     
     /// Atualiza as configurações do jogo (chamado quando um stadium é carregado)
+    /// TODO: Refatorar para receber propriedades genéricas de entidades do mapa
     pub fn update_game_config(
         &mut self,
         walls: FieldWalls,
-        player_config: PlayerConfig,
-        ball_config: BallConfig,
     ) {
-        self.walls = walls;
-        self.player_config = player_config;
-        self.ball_config = ball_config;
-        self.field_width = self.walls.field_width;
-        self.field_height = self.walls.field_height;
+        self.field_width = walls.field_width;
+        self.field_height = walls.field_height;
+        self.walls = walls.clone();
         
-        // Recria o estado do jogo com as novas configurações
-        self.game_state = GameState::new(
-            self.num_players,
-            &self.player_config,
-            &self.ball_config,
-            self.field_width,
-            self.field_height,
-        );
+        // Recria o estado do jogo com as novas paredes
+        self.game_state = GameState::new(); // Usa defaults
+        self.game_state.field = walls;
     }
 }
 

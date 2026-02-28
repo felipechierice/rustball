@@ -103,7 +103,7 @@ async function initWasm() {
         INPUT_DOWN = wasm.input_down();
         INPUT_LEFT = wasm.input_left();
         INPUT_RIGHT = wasm.input_right();
-        INPUT_KICK = wasm.input_kick();
+        INPUT_KICK = wasm.input_btn1();  // BTN_1 para compatibilidade
         
         return true;
     } catch (e) {
@@ -136,6 +136,28 @@ async function loadStadium(mapPath = 'default_map.json') {
         }
         return true;
     } catch (e) {
+        return false;
+    }
+}
+
+/**
+ * Carrega um script de lógica de jogo (Rhai) e envia para o WASM
+ */
+async function loadGameScript(scriptPath = 'soccer.rhai') {
+    try {
+        const response = await fetch(scriptPath);
+        if (!response.ok) {
+            throw new Error(`Failed to fetch ${scriptPath}: ${response.status}`);
+        }
+        const scriptStr = await response.text();
+        
+        if (game && game.load_game_script) {
+            game.load_game_script(scriptStr);
+            console.log(`✅ Game script loaded: ${scriptPath}`);
+        }
+        return true;
+    } catch (e) {
+        console.warn(`⚠️ Could not load game script: ${e.message}`);
         return false;
     }
 }
@@ -182,63 +204,55 @@ function createGame() {
 function createDemoGame() {
     return {
         tick: 0,
-        players: [
-            { x: 210, y: 200, team: 0, holding_kick: false },
-            { x: 630, y: 200, team: 1, holding_kick: false },
+        entities: [
+            { id: 0, x: 200, y: 200, radius: 15, color: 0xFF3333FF },  // Vermelho
+            { id: 1, x: 640, y: 200, radius: 15, color: 0x3333FFFF },  // Azul
+            { id: 2, x: 420, y: 200, radius: 10, color: 0xFFFFFFFF },  // Branco (bola)
         ],
-        ball: { x: 420, y: 200 },
-        score: { red: 0, blue: 0 },
         _currentInput: 0,
         
         set_input(input) {
             this._currentInput = input;
-            // Move player 0 based on input
+            // Move primeira entidade baseado no input
             const speed = 3;
-            if (input & INPUT_UP) this.players[0].y -= speed;
-            if (input & INPUT_DOWN) this.players[0].y += speed;
-            if (input & INPUT_LEFT) this.players[0].x -= speed;
-            if (input & INPUT_RIGHT) this.players[0].x += speed;
-            
-            // Track kick state
-            this.players[0].holding_kick = !!(input & INPUT_KICK);
+            if (input & INPUT_UP) this.entities[0].y -= speed;
+            if (input & INPUT_DOWN) this.entities[0].y += speed;
+            if (input & INPUT_LEFT) this.entities[0].x -= speed;
+            if (input & INPUT_RIGHT) this.entities[0].x += speed;
         },
         
         update(dt) {
             this.tick++;
-            // Simple ball physics
-            const dx = this.ball.x - this.players[0].x;
-            const dy = this.ball.y - this.players[0].y;
+            // Simula física simples da "bola" (terceira entidade)
+            const player = this.entities[0];
+            const ball = this.entities[2];
+            const dx = ball.x - player.x;
+            const dy = ball.y - player.y;
             const dist = Math.sqrt(dx * dx + dy * dy);
             if (dist < 25) {
-                this.ball.x += dx / dist * 5;
-                this.ball.y += dy / dist * 5;
+                ball.x += dx / dist * 5;
+                ball.y += dy / dist * 5;
             }
             
             // Bounce off walls
-            if (this.ball.x < 10 || this.ball.x > 830) {
-                this.ball.x = Math.max(10, Math.min(830, this.ball.x));
+            if (ball.x < 10 || ball.x > 830) {
+                ball.x = Math.max(10, Math.min(830, ball.x));
             }
-            if (this.ball.y < 10 || this.ball.y > 390) {
-                this.ball.y = Math.max(10, Math.min(390, this.ball.y));
+            if (ball.y < 10 || ball.y > 390) {
+                ball.y = Math.max(10, Math.min(390, ball.y));
             }
         },
         
         get_render_state() {
             const self = this;
             return {
-                player_count: () => 2,
-                player_x: (i) => self.players[i].x,
-                player_y: (i) => self.players[i].y,
-                player_radius: () => 15,
-                player_team: (i) => self.players[i].team,
-                player_holding_kick: (i) => self.players[i].holding_kick,
-                ball_x: () => self.ball.x,
-                ball_y: () => self.ball.y,
-                ball_radius: () => 10,
-                score_red: () => self.score.red,
-                score_blue: () => self.score.blue,
+                entity_count: () => self.entities.length,
+                entity_id: (i) => self.entities[i].id,
+                entity_x: (i) => self.entities[i].x,
+                entity_y: (i) => self.entities[i].y,
+                entity_radius: (i) => self.entities[i].radius,
+                entity_color: (i) => self.entities[i].color,
                 tick: () => self.tick,
-                kick_radius: () => 30,
             };
         },
         
@@ -247,13 +261,14 @@ function createDemoGame() {
         goal_width: () => 10,
         goal_height: () => 140,
         current_tick: () => this.tick,
-        score: () => `${this.score.red}-${this.score.blue}`,
+        score: () => "0-0",
         reset() {
             this.tick = 0;
-            this.players[0] = { x: 210, y: 200, team: 0, holding_kick: false };
-            this.players[1] = { x: 630, y: 200, team: 1, holding_kick: false };
-            this.ball = { x: 420, y: 200 };
-            this.score = { red: 0, blue: 0 };
+            this.entities = [
+                { id: 0, x: 200, y: 200, radius: 15, color: 0xFF3333FF },
+                { id: 1, x: 640, y: 200, radius: 15, color: 0x3333FFFF },
+                { id: 2, x: 420, y: 200, radius: 10, color: 0xFFFFFFFF },
+            ];
         },
         set_offline_mode() {},
         connection_state: () => 'Disconnected',
@@ -386,6 +401,7 @@ async function attemptReconnect() {
             
             // Recarrega stadium para garantir estado limpo
             await loadStadium('default_map.json');
+            await loadGameScript('soccer.rhai');
             
             // Tenta reconectar
             await game.connect(lastSuccessfulServer, lastSuccessfulRoomId);
@@ -566,6 +582,7 @@ function setupUI() {
             
             // Recarrega o stadium antes de conectar para garantir configurações atualizadas
             await loadStadium('default_map.json');
+            await loadGameScript('soccer.rhai');
             
             await game.connect(server, roomId);
             
@@ -614,6 +631,7 @@ function setupUI() {
             
             // Recarrega o stadium antes de conectar para garantir configurações atualizadas
             await loadStadium('default_map.json');
+            await loadGameScript('soccer.rhai');
             
             await game.connect(server, roomId);
             
@@ -1135,28 +1153,21 @@ function smartLerp(prevPos, currPos, prevVel, currVel, t, threshold = 2.0) {
 function captureSnapshot(game) {
     const state = game.get_render_state();
     
-    // Extrai dados posicionais para objeto JS
+    // Extrai dados das entidades genéricas
     const snapshot = {
-        ball_x: state.ball_x(),
-        ball_y: state.ball_y(),
-        ball_radius: state.ball_radius(),
-        score_red: state.score_red(),
-        score_blue: state.score_blue(),
         tick: state.tick(),
-        kick_radius: state.kick_radius(),
-        players: []
+        entities: []
     };
     
-    // Captura posições de todos os jogadores
-    const playerCount = state.player_count();
-    for (let i = 0; i < playerCount; i++) {
-        snapshot.players.push({
-            x: state.player_x(i),
-            y: state.player_y(i),
-            radius: state.player_radius(i),
-            team: state.player_team(i),
-            holding_kick: state.player_holding_kick(i),
-            username: state.player_username(i)
+    // Captura dados de todas as entidades
+    const entityCount = state.entity_count();
+    for (let i = 0; i < entityCount; i++) {
+        snapshot.entities.push({
+            id: state.entity_id(i),
+            x: state.entity_x(i),
+            y: state.entity_y(i),
+            radius: state.entity_radius(i),
+            color: state.entity_color(i)
         });
     }
     
@@ -1264,16 +1275,14 @@ function gameLoop(timestamp) {
         const scaledPlayableWidth = playableWidth * currentZoom;
         const scaledPlayableHeight = playableHeight * currentZoom;
         
-        // Obtém o índice do jogador local para câmera
-        const localPlayerIndex = game.local_player_index ? game.local_player_index() : 0;
+        // Obtém posição da primeira entidade para a câmera (interpolada)
+        let localPlayerX = fieldWidth / 2;  // Default: centro do campo
+        let localPlayerY = fieldHeight / 2;
         
-        // Obtém posição do jogador local (interpolada)
-        let localPlayerX = 0;
-        let localPlayerY = 0;
-        if (currentState.players.length > localPlayerIndex) {
-            const current = currentState.players[localPlayerIndex];
-            const previous = (previousState && previousState.players && previousState.players[localPlayerIndex])
-                ? previousState.players[localPlayerIndex]
+        if (currentState.entities.length > 0) {
+            const current = currentState.entities[0];
+            const previous = (previousState && previousState.entities && previousState.entities[0])
+                ? previousState.entities[0]
                 : current;
             localPlayerX = lerp(previous.x, current.x, alpha);
             localPlayerY = lerp(previous.y, current.y, alpha);
@@ -1330,22 +1339,18 @@ function gameLoop(timestamp) {
         // Desenha campo
         drawField(fieldWidth, fieldHeight, goalWidth, goalHeight);
 
-        // Desenha jogadores com interpolação
-        // Calcula se deve mostrar o indicador de chute baseado no tempo mínimo (feedback visual)
-        const timeSinceKickPress = timestamp - kickPressTimestamp;
-        const showKickIndicatorOverride = (inputState & INPUT_KICK) && timeSinceKickPress < KICK_INDICATOR_MIN_DURATION;
-        
-        for (let i = 0; i < currentState.players.length; i++) {
-            const current = currentState.players[i];
-            const previous = (previousState && previousState.players && previousState.players[i]) 
-                ? previousState.players[i] 
+        // Desenha todas as entidades com interpolação
+        for (let i = 0; i < currentState.entities.length; i++) {
+            const current = currentState.entities[i];
+            const previous = (previousState && previousState.entities && previousState.entities[i]) 
+                ? previousState.entities[i] 
                 : current;
             
             // Interpola posições usando as configurações do usuário
             let renderX, renderY;
             
             if (interpolationEnabled) {
-                // Aplica interpolação configurável (mesma lógica da bola)
+                // Aplica interpolação configurável
                 const effectiveAlpha = Math.pow(alpha, 2) * interpolationAlpha;
                 renderX = lerp(previous.x, current.x, effectiveAlpha);
                 renderY = lerp(previous.y, current.y, effectiveAlpha);
@@ -1355,76 +1360,39 @@ function gameLoop(timestamp) {
                 renderY = current.y;
             }
             
-            // Para o jogador local, aplica o override do indicador de chute
-            // Isso garante feedback visual mínimo mesmo quando o chute é instantâneo
-            const shouldShowKick = current.holding_kick || (i === localPlayerIndex && showKickIndicatorOverride);
-            const isLocalPlayer = (i === localPlayerIndex);
+            // Desenha círculo da entidade
+            ctx.beginPath();
+            ctx.arc(renderX, renderY, current.radius, 0, Math.PI * 2);
             
-            drawPlayer(
-                renderX,
-                renderY,
-                current.radius,
-                current.team,
-                shouldShowKick,
-                kickRadius,
-                isLocalPlayer,
-                current.username
-            );
-        }
-
-        // Desenha bola - usa configurações de interpolação do usuário
-        const prevBall = previousState || currentState;
-        
-        let renderBallX, renderBallY;
-        
-        if (interpolationEnabled) {
-            // Aplica interpolação configurável
-            // Alpha base é elevado ao quadrado e multiplicado pelo fator do usuário
-            const effectiveAlpha = Math.pow(alpha, 2) * interpolationAlpha;
+            // Converte cor u32 ARGB para hex
+            const colorHex = '#' + (current.color & 0xFFFFFF).toString(16).padStart(6, '0');
+            ctx.fillStyle = colorHex;
+            ctx.fill();
             
-            renderBallX = lerp(prevBall.ball_x, currentState.ball_x, effectiveAlpha);
-            renderBallY = lerp(prevBall.ball_y, currentState.ball_y, effectiveAlpha);
-        } else {
-            // Sem interpolação: snap direto para a posição física atual
-            renderBallX = currentState.ball_x;
-            renderBallY = currentState.ball_y;
+            // Borda escura
+            ctx.strokeStyle = 'rgba(0, 0, 0, 0.3)';
+            ctx.lineWidth = 2;
+            ctx.stroke();
         }
-        
-        drawBall(renderBallX, renderBallY, currentState.ball_radius);
-        drawBall(renderBallX, renderBallY, currentState.ball_radius);
 
         ctx.restore();
 
-        // Atualiza placar na UI
-        document.getElementById('score-red').textContent = currentState.score_red;
-        document.getElementById('score-blue').textContent = currentState.score_blue;
-
-        // Calcula velocidades para debug
-        let playerSpeed = 0;
-        let ballSpeed = 0;
-        
-        // Velocidade do jogador local (se existir)
-        if (previousState && previousState.players && previousState.players[localPlayerIndex]) {
-            const current = currentState.players[localPlayerIndex];
-            const previous = previousState.players[localPlayerIndex];
+        // Calcula velocidades genéricas para debug (primeira entidade)
+        let entitySpeed = 0;
+        if (previousState && previousState.entities && previousState.entities.length > 0 && currentState.entities.length > 0) {
+            const current = currentState.entities[0];
+            const previous = previousState.entities[0];
             const dx = current.x - previous.x;
             const dy = current.y - previous.y;
-            playerSpeed = Math.sqrt(dx * dx + dy * dy);
-        }
-        
-        // Velocidade da bola
-        if (previousState) {
-            const dx = currentState.ball_x - previousState.ball_x;
-            const dy = currentState.ball_y - previousState.ball_y;
-            ballSpeed = Math.sqrt(dx * dx + dy * dy);
+            entitySpeed = Math.sqrt(dx * dx + dy * dy);
         }
 
         // Atualiza debug info
         document.getElementById('debug-tick').textContent = currentState.tick;
         document.getElementById('debug-fps').textContent = currentFps;
         document.getElementById('debug-input').textContent = inputState.toString(2).padStart(5, '0');
-        document.getElementById('debug-player-speed').textContent = playerSpeed.toFixed(2);
-        document.getElementById('debug-ball-speed').textContent = ballSpeed.toFixed(2);
+        document.getElementById('debug-player-speed').textContent = entitySpeed.toFixed(2);
+        document.getElementById('debug-ball-speed').textContent = currentState.entities.length.toString();
         
         // Atualiza ping (apenas em modo online)
         const ping = game.get_ping();
@@ -1463,6 +1431,9 @@ async function main() {
     // IMPORTANTE: Carrega o stadium ANTES de fazer qualquer coisa
     // Isso garante que as cores e configurações corretas sejam aplicadas
     await loadStadium('default_map.json');
+    
+    // Carrega o script de lógica do jogo (modo futebol)
+    await loadGameScript('soccer.rhai');
 
     // Configura input e UI
     setupInput();

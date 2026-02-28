@@ -143,7 +143,29 @@ function rel(p) {
   return path.relative(rootDir, p).split(path.sep).join("/");
 }
 
-const files = listRsFiles(rootDir).sort((a, b) => rel(a).localeCompare(rel(b)));
+// Parse argumentos da linha de comando
+let files;
+const filesArg = process.argv.find(arg => arg.startsWith('--files='));
+
+if (filesArg) {
+  // Usar lista de arquivos especificada
+  const fileList = filesArg.substring('--files='.length).split(',');
+  files = fileList.map(f => path.resolve(rootDir, f.trim()));
+  
+  // Verificar se todos os arquivos existem
+  for (const file of files) {
+    if (!fs.existsSync(file)) {
+      console.error(`Erro: arquivo não encontrado: ${file}`);
+      process.exit(1);
+    }
+  }
+  
+  files.sort((a, b) => rel(a).localeCompare(rel(b)));
+} else {
+  // Usar todos os arquivos .rs do projeto
+  files = listRsFiles(rootDir).sort((a, b) => rel(a).localeCompare(rel(b)));
+}
+
 const blocks = [
   "# Rust code snapshot",
   "",
