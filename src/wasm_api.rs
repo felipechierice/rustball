@@ -199,9 +199,12 @@ impl RustballGame {
     }
 
     /// Define o input delay (frames de atraso no input local)
+    /// No modo online, isso também configura o input_delay do GGRS
     #[wasm_bindgen]
     pub fn set_input_delay(&mut self, frames: u8) {
         self.input_delay_frames = frames.min(20);
+        // Configura também no GGRS para que seja aplicado na sessão online
+        self.network.set_ggrs_input_delay(frames as usize);
     }
     
     /// Define o username do jogador local
@@ -348,7 +351,16 @@ impl RustballGame {
         };
         
         // Calcula estado extrapolado para renderização suave
-        let frames_ahead = (self.extrapolation_ms / 16.666).ceil() as u32;
+        let base_frames_ahead = (self.extrapolation_ms / 16.666).ceil() as u32;
+        
+        // No modo online, compensamos automaticamente o input_delay do GGRS
+        // para que a extrapolação visual seja equivalente ao modo offline
+        let frames_ahead = if self.offline_mode {
+            base_frames_ahead
+        } else {
+            // Adiciona o input_delay do GGRS (configurado pelo usuário) à extrapolação
+            base_frames_ahead + self.network.ggrs_input_delay() as u32
+        };
         
         let display_state = if frames_ahead > 0 {
             if self.offline_mode {
@@ -450,6 +462,47 @@ impl RustballGame {
         } else {
             self.network.local_player_handle().unwrap_or(0)
         }
+    }
+    
+    /// Retorna o ping (latência) em milissegundos
+    /// Retorna -1 se não estiver conectado ou em modo offline
+    #[wasm_bindgen]
+    pub fn get_ping(&self) -> i32 {
+        web_sys::console::log_1(&format!("get_ping: offline_mode = {}", self.offline_mode).into());
+        
+        if self.offline_mode {
+            return -1;
+        }
+        
+        match self.network.get_ping() {
+            Some(ping) => {
+                let ping_i32 = ping as i32;
+                web_sys::console::log_1(&format!("get_ping: retornando {}ms", ping_i32).into());
+                ping_i32
+            },
+            None => {
+                web_sys::console::log_1(&"get_ping: network.get_ping() retornou None".into());
+                -1
+            }
+        }
+    }
+    
+    /// Retorna contagem de rollbacks desde a conexão
+    #[wasm_bindgen]
+    pub fn get_rollback_count(&self) -> u32 {
+        if self.offline_mode {
+            return 0;
+        }
+        self.network.get_net_stats().rollback_count
+    }
+    
+    /// Retorna o máximo de frames de rollback observado
+    #[wasm_bindgen]
+    pub fn get_max_rollback_frames(&self) -> u8 {
+        if self.offline_mode {
+            return 0;
+        }
+        self.network.get_net_stats().max_rollback_frames
     }
 
     /// Reseta o jogo

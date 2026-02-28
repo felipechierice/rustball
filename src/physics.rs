@@ -148,12 +148,18 @@ pub struct Player {
     pub team: u8, // 0 = time vermelho, 1 = time azul
     pub is_holding_kick: bool, // Se está segurando a tecla de chute
     pub kick_ready: bool, // Se o chute está "carregado" (pronto para disparar no contato)
-    /// Nome do jogador (username)
+    /// Nome do jogador (username) - NÃO serializado para evitar desync
+    #[serde(skip, default = "default_username")]
     pub username: String,
     /// Grupo de colisão (quem eu sou)
     pub c_group: u32,
     /// Máscara de colisão (com quem eu colido)
     pub c_mask: u32,
+}
+
+/// Função auxiliar para valor padrão do username na deserialização
+fn default_username() -> String {
+    String::from("Player")
 }
 
 impl Default for Player {

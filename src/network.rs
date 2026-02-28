@@ -16,6 +16,11 @@ use ggrs::{
 };
 use matchbox_socket::{PeerId, WebRtcSocket};
 
+// Função auxiliar para logging no console do navegador
+fn log(s: &str) {
+    web_sys::console::log_1(&s.into());
+}
+
 /// Configuração do GGRS para networking - usa PeerId do Matchbox
 #[derive(Debug)]
 pub struct MatchboxGgrsConfig;
@@ -43,6 +48,21 @@ pub enum ConnectionState {
     Connected,
     /// Erro de conexão
     Error,
+}
+
+/// Estatísticas de rede para debugging
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NetworkStats {
+    /// Contagem de rollbacks desde a conexão
+    pub rollback_count: u32,
+    /// Último frame de rollback
+    pub last_rollback_frame: i32,
+    /// Frames de rollback máximo observado
+    pub max_rollback_frames: u8,
+    /// Ping atual em ms
+    pub ping_ms: u32,
+    /// Frames preditos atualmente
+    pub predicted_frames: u8,
 }
 
 /// Gerenciador de rede com Matchbox
@@ -92,6 +112,12 @@ pub struct NetworkManager {
     
     /// Username do jogador local
     local_username: String,
+    
+    /// Estatísticas de rede
+    net_stats: NetworkStats,
+    
+    /// Input delay do GGRS (configurável pelo usuário)
+    ggrs_input_delay: usize,
 }
 
 impl Default for NetworkManager {
@@ -124,6 +150,8 @@ impl NetworkManager {
             field_width,
             field_height,
             local_username: String::from("Player"),
+            net_stats: NetworkStats::default(),
+            ggrs_input_delay: 0, // Sem delay adicional por padrão
         }
     }
     
@@ -227,6 +255,16 @@ impl NetworkManager {
         self.state
     }
 
+    /// Define o input delay do GGRS (deve ser chamado ANTES de conectar)
+    pub fn set_ggrs_input_delay(&mut self, frames: usize) {
+        self.ggrs_input_delay = frames.min(20);
+    }
+    
+    /// Retorna o input delay do GGRS configurado
+    pub fn ggrs_input_delay(&self) -> usize {
+        self.ggrs_input_delay
+    }
+
     /// Inicia a sessão GGRS com os peers conectados
     fn start_session(&mut self, peers: Vec<PeerId>) -> Result<(), GgrsError> {
         let socket = self.socket.take().ok_or(GgrsError::InvalidRequest {
@@ -236,13 +274,18 @@ impl NetworkManager {
         let local_handle = if self.is_host { 0 } else { 1 };
         let remote_handle = if self.is_host { 1 } else { 0 };
 
+        // Parâmetros otimizados:
+        // - max_prediction_window: 12 frames (~200ms) permite latências maiores sem travar
+        // - input_delay: configurável pelo usuário (0 = mais responsivo, mais rollbacks)
+        log(&format!("Iniciando sessão GGRS com input_delay={}", self.ggrs_input_delay));
+        
         let mut builder = SessionBuilder::<MatchboxGgrsConfig>::new()
             .with_num_players(self.num_players)
-            .with_max_prediction_window(8)
+            .with_max_prediction_window(12)
             .expect("Invalid prediction window")
             .with_fps(60)
             .expect("Invalid FPS")
-            .with_input_delay(2);
+            .with_input_delay(self.ggrs_input_delay);
 
         // Adiciona jogador local
         builder = builder
@@ -287,6 +330,10 @@ impl NetworkManager {
             .add_local_input(local_handle, local_input)
             .map_err(|e| format!("Failed to add input: {:?}", e))?;
 
+        // Rastreia se houve rollback neste frame
+        let mut had_rollback = false;
+        let mut rollback_frames = 0u8;
+
         // Processa frame
         match session.advance_frame() {
             Ok(requests) => {
@@ -297,7 +344,12 @@ impl NetworkManager {
                             let checksum = Some(self.game_state.checksum() as u128);
                             cell.save(frame, Some(state_bytes), checksum);
                         }
-                        GgrsRequest::LoadGameState { cell, frame: _ } => {
+                        GgrsRequest::LoadGameState { cell, frame } => {
+                            // Rollback detectado!
+                            had_rollback = true;
+                            let current_frame = self.game_state.tick as i32;
+                            rollback_frames = (current_frame - frame).max(0) as u8;
+                            
                             if let Some(state_bytes) = cell.load() {
                                 self.game_state = GameState::deserialize(&state_bytes);
                             }
@@ -324,6 +376,15 @@ impl NetworkManager {
                                 &self.ball_config,
                             );
                         }
+                    }
+                }
+                
+                // Atualiza estatísticas de rollback
+                if had_rollback {
+                    self.net_stats.rollback_count += 1;
+                    self.net_stats.last_rollback_frame = self.game_state.tick as i32;
+                    if rollback_frames > self.net_stats.max_rollback_frames {
+                        self.net_stats.max_rollback_frames = rollback_frames;
                     }
                 }
             }
@@ -380,6 +441,49 @@ impl NetworkManager {
         self.local_handle = None;
         self.peer_handles.clear();
         self.error_message = None;
+    }
+    
+    /// Retorna o ping (RTT) em milissegundos para o peer remoto
+    /// Retorna None se não estiver conectado ou se não houver stats disponíveis
+    pub fn get_ping(&self) -> Option<u128> {
+        let session = self.session.as_ref()?;
+        
+        // Pega o handle do jogador remoto (o que não somos nós)
+        let remote_handle = if self.is_host { 1 } else { 0 };
+        
+        // Tenta obter network stats do GGRS
+        match session.network_stats(remote_handle) {
+            Ok(stats) => {
+                // O GGRS retorna ping em microssegundos, convertemos para ms
+                let ping_ms = stats.ping / 1000;
+                log(&format!("Ping obtido: {}ms (raw: {}μs)", ping_ms, stats.ping));
+                Some(ping_ms)
+            },
+            Err(e) => {
+                log(&format!("Erro ao obter ping: {:?}", e));
+                None
+            }
+        }
+    }
+    
+    /// Retorna estatísticas de rede (rollbacks, ping, etc.)
+    pub fn get_net_stats(&self) -> NetworkStats {
+        let mut stats = self.net_stats;
+        
+        // Atualiza ping atual
+        if let Some(ping) = self.get_ping() {
+            stats.ping_ms = ping as u32;
+        }
+        
+        // Obtém frames preditos do GGRS se disponível
+        if let Some(session) = &self.session {
+            let remote_handle = if self.is_host { 1 } else { 0 };
+            if let Ok(ggrs_stats) = session.network_stats(remote_handle) {
+                stats.predicted_frames = ggrs_stats.send_queue_len as u8;
+            }
+        }
+        
+        stats
     }
     
     /// Atualiza as configurações do jogo (chamado quando um stadium é carregado)

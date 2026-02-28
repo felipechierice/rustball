@@ -73,6 +73,10 @@ let cameraX = 0;  // Posição X da câmera (para seguir jogador)
 let cameraY = 0;  // Posição Y da câmera
 const CAMERA_SMOOTHING = 0.03;  // Suavização do movimento da câmera (0-1, menor = mais suave)
 
+// Configurações de interpolação
+let interpolationEnabled = true;  // Se a interpolação está ativada
+let interpolationAlpha = 1.0;  // Multiplicador do alpha de interpolação (0-2)
+
 /**
  * Inicializa o módulo WASM
  */
@@ -613,6 +617,35 @@ function setupUI() {
         localStorage.setItem('rustball_show_debug', e.target.checked);
     });
 
+    // Interpolação toggle
+    const interpolationToggle = document.getElementById('setting-interpolation-enabled');
+    const interpolationAlphaRow = document.getElementById('interpolation-alpha-row');
+    
+    interpolationToggle.addEventListener('change', (e) => {
+        interpolationEnabled = e.target.checked;
+        interpolationAlphaRow.style.display = e.target.checked ? 'flex' : 'none';
+        localStorage.setItem('rustball_interpolation_enabled', e.target.checked);
+    });
+
+    // Interpolation alpha slider e input
+    const interpolationAlphaSlider = document.getElementById('setting-interpolation-alpha');
+    const interpolationAlphaValue = document.getElementById('interpolation-alpha-value');
+    
+    interpolationAlphaSlider.addEventListener('input', (e) => {
+        const value = parseFloat(e.target.value);
+        interpolationAlphaValue.value = value;
+        interpolationAlpha = value;
+        localStorage.setItem('rustball_interpolation_alpha', value);
+    });
+    
+    interpolationAlphaValue.addEventListener('input', (e) => {
+        let value = parseFloat(e.target.value) || 0;
+        value = Math.max(0, Math.min(2, value));
+        interpolationAlphaSlider.value = value;
+        interpolationAlpha = value;
+        localStorage.setItem('rustball_interpolation_alpha', value);
+    });
+
     // Load saved settings from localStorage
     const savedExtrapolation = localStorage.getItem('rustball_extrapolation');
     if (savedExtrapolation !== null) {
@@ -638,6 +671,20 @@ function setupUI() {
         const showDebug = savedShowDebug === 'true';
         debugInfoToggle.checked = showDebug;
         debugInfoDiv.style.display = showDebug ? 'block' : 'none';
+    }
+
+    const savedInterpolationEnabled = localStorage.getItem('rustball_interpolation_enabled');
+    if (savedInterpolationEnabled !== null) {
+        interpolationEnabled = savedInterpolationEnabled === 'true';
+        interpolationToggle.checked = interpolationEnabled;
+        interpolationAlphaRow.style.display = interpolationEnabled ? 'flex' : 'none';
+    }
+
+    const savedInterpolationAlpha = localStorage.getItem('rustball_interpolation_alpha');
+    if (savedInterpolationAlpha !== null) {
+        interpolationAlpha = parseFloat(savedInterpolationAlpha);
+        interpolationAlphaSlider.value = interpolationAlpha;
+        interpolationAlphaValue.value = interpolationAlpha;
     }
 }
 
@@ -921,6 +968,23 @@ function lerp(a, b, t) {
 }
 
 /**
+ * Interpolação linear "inteligente" que detecta mudanças bruscas de direção
+ * e desativa a interpolação nesses casos (evita tremor em quiques)
+ */
+function smartLerp(prevPos, currPos, prevVel, currVel, t, threshold = 2.0) {
+    // Se a velocidade mudou de sinal (quique), não interpola
+    // Isso evita o "efeito elástico" quando a bola/jogador muda de direção
+    const velocityReversed = (prevVel * currVel < 0) && (Math.abs(prevVel) > threshold || Math.abs(currVel) > threshold);
+    
+    if (velocityReversed) {
+        // Snap direto para posição atual em caso de quique
+        return currPos;
+    }
+    
+    return lerp(prevPos, currPos, t);
+}
+
+/**
  * Captura um snapshot do estado do jogo em um objeto JS puro
  * (para evitar problemas com o WASM lifecycle)
  */
@@ -1133,9 +1197,19 @@ function gameLoop(timestamp) {
                 ? previousState.players[i] 
                 : current;
             
-            // Interpola posições
-            const renderX = lerp(previous.x, current.x, alpha);
-            const renderY = lerp(previous.y, current.y, alpha);
+            // Interpola posições usando as configurações do usuário
+            let renderX, renderY;
+            
+            if (interpolationEnabled) {
+                // Aplica interpolação configurável (mesma lógica da bola)
+                const effectiveAlpha = Math.pow(alpha, 2) * interpolationAlpha;
+                renderX = lerp(previous.x, current.x, effectiveAlpha);
+                renderY = lerp(previous.y, current.y, effectiveAlpha);
+            } else {
+                // Sem interpolação: snap direto para a posição física atual
+                renderX = current.x;
+                renderY = current.y;
+            }
             
             // Para o jogador local, aplica o override do indicador de chute
             // Isso garante feedback visual mínimo mesmo quando o chute é instantâneo
@@ -1154,10 +1228,25 @@ function gameLoop(timestamp) {
             );
         }
 
-        // Desenha bola com interpolação
+        // Desenha bola - usa configurações de interpolação do usuário
         const prevBall = previousState || currentState;
-        const renderBallX = lerp(prevBall.ball_x, currentState.ball_x, alpha);
-        const renderBallY = lerp(prevBall.ball_y, currentState.ball_y, alpha);
+        
+        let renderBallX, renderBallY;
+        
+        if (interpolationEnabled) {
+            // Aplica interpolação configurável
+            // Alpha base é elevado ao quadrado e multiplicado pelo fator do usuário
+            const effectiveAlpha = Math.pow(alpha, 2) * interpolationAlpha;
+            
+            renderBallX = lerp(prevBall.ball_x, currentState.ball_x, effectiveAlpha);
+            renderBallY = lerp(prevBall.ball_y, currentState.ball_y, effectiveAlpha);
+        } else {
+            // Sem interpolação: snap direto para a posição física atual
+            renderBallX = currentState.ball_x;
+            renderBallY = currentState.ball_y;
+        }
+        
+        drawBall(renderBallX, renderBallY, currentState.ball_radius);
         drawBall(renderBallX, renderBallY, currentState.ball_radius);
 
         ctx.restore();
@@ -1192,6 +1281,18 @@ function gameLoop(timestamp) {
         document.getElementById('debug-input').textContent = inputState.toString(2).padStart(5, '0');
         document.getElementById('debug-player-speed').textContent = playerSpeed.toFixed(2);
         document.getElementById('debug-ball-speed').textContent = ballSpeed.toFixed(2);
+        
+        // Atualiza ping (apenas em modo online)
+        const ping = game.get_ping();
+        document.getElementById('debug-ping').textContent = ping >= 0 ? `${ping}ms` : '--';
+        
+        // Atualiza estatísticas de rollback (se disponível)
+        const rollbackEl = document.getElementById('debug-rollback');
+        if (rollbackEl && game.get_rollback_count) {
+            const rollbackCount = game.get_rollback_count();
+            const maxRollback = game.get_max_rollback_frames();
+            rollbackEl.textContent = rollbackCount > 0 ? `${rollbackCount} (max: ${maxRollback}f)` : '--';
+        }
     }
 
     requestAnimationFrame(gameLoop);
