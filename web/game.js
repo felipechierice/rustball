@@ -1225,6 +1225,18 @@ function lerp(a, b, t) {
 }
 
 /**
+ * Interpolação linear de ângulos (lida com wrap-around em ±π)
+ * Ex: lerp de -3.0 para 3.0 deve ir pelo caminho curto (via 3.14...)
+ */
+function lerpAngle(a, b, t) {
+    // Normaliza diferença para range [-π, π]
+    let diff = b - a;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    return a + diff * t;
+}
+
+/**
  * Interpolação linear "inteligente" que detecta mudanças bruscas de direção
  * e desativa a interpolação nesses casos (evita tremor em quiques)
  */
@@ -1262,6 +1274,10 @@ function captureSnapshot(game) {
             x: state.entity_x(i),
             y: state.entity_y(i),
             radius: state.entity_radius(i),
+            width: state.entity_width(i),
+            height: state.entity_height(i),
+            rotation: state.entity_rotation(i),
+            shapeType: state.entity_shape_type(i), // 0 = Circle, 1 = Box
             color: state.entity_color(i),
             controllerId: state.entity_controller_id(i)
         });
@@ -1452,32 +1468,88 @@ function gameLoop(timestamp) {
                 : current;
             
             // Interpola posições usando as configurações do usuário
-            let renderX, renderY;
+            let renderX, renderY, renderRotation;
             
             if (interpolationEnabled) {
                 // Aplica interpolação configurável
                 const effectiveAlpha = Math.pow(alpha, 2) * interpolationAlpha;
                 renderX = lerp(previous.x, current.x, effectiveAlpha);
                 renderY = lerp(previous.y, current.y, effectiveAlpha);
+                // Interpola rotação (cuidado com wrap-around de ângulos)
+                renderRotation = lerpAngle(previous.rotation || 0, current.rotation || 0, effectiveAlpha);
             } else {
                 // Sem interpolação: snap direto para a posição física atual
                 renderX = current.x;
                 renderY = current.y;
+                renderRotation = current.rotation || 0;
             }
-            
-            // Desenha círculo da entidade
-            ctx.beginPath();
-            ctx.arc(renderX, renderY, current.radius, 0, Math.PI * 2);
             
             // Converte cor u32 RRGGBBAA para hex RGB (extrai os primeiros 24 bits)
             const colorHex = '#' + ((current.color >>> 8) & 0xFFFFFF).toString(16).padStart(6, '0');
-            ctx.fillStyle = colorHex;
-            ctx.fill();
             
-            // Borda escura
-            ctx.strokeStyle = 'rgba(0, 0, 0, 0.3)';
-            ctx.lineWidth = 2;
-            ctx.stroke();
+            // Desenha baseado no tipo de forma
+            if (current.shapeType === 1) {
+                // === BOX (Retângulo com rotação) ===
+                const w = current.width;
+                const h = current.height;
+                
+                ctx.save();
+                ctx.translate(renderX, renderY);
+                ctx.rotate(renderRotation);
+                
+                // Desenha retângulo centrado
+                ctx.beginPath();
+                ctx.rect(-w / 2, -h / 2, w, h);
+                ctx.fillStyle = colorHex;
+                ctx.fill();
+                
+                // Borda escura
+                ctx.strokeStyle = 'rgba(0, 0, 0, 0.3)';
+                ctx.lineWidth = 2;
+                ctx.stroke();
+                
+                ctx.restore();
+            } else {
+                // === CIRCLE (padrão) ===
+                // Círculos podem ter rotação visual (ex: indicador de direção)
+                if (renderRotation !== 0) {
+                    ctx.save();
+                    ctx.translate(renderX, renderY);
+                    ctx.rotate(renderRotation);
+                    
+                    // Desenha círculo
+                    ctx.beginPath();
+                    ctx.arc(0, 0, current.radius, 0, Math.PI * 2);
+                    ctx.fillStyle = colorHex;
+                    ctx.fill();
+                    
+                    // Borda escura
+                    ctx.strokeStyle = 'rgba(0, 0, 0, 0.3)';
+                    ctx.lineWidth = 2;
+                    ctx.stroke();
+                    
+                    // Indicador de direção (linha do centro até a borda)
+                    ctx.beginPath();
+                    ctx.moveTo(0, 0);
+                    ctx.lineTo(current.radius * 0.8, 0);
+                    ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
+                    ctx.lineWidth = 2;
+                    ctx.stroke();
+                    
+                    ctx.restore();
+                } else {
+                    // Sem rotação - renderização simples (mais rápida)
+                    ctx.beginPath();
+                    ctx.arc(renderX, renderY, current.radius, 0, Math.PI * 2);
+                    ctx.fillStyle = colorHex;
+                    ctx.fill();
+                    
+                    // Borda escura
+                    ctx.strokeStyle = 'rgba(0, 0, 0, 0.3)';
+                    ctx.lineWidth = 2;
+                    ctx.stroke();
+                }
+            }
         }
 
         ctx.restore();

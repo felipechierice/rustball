@@ -3,9 +3,9 @@
 //! Este módulo contém o GameState principal e a função `advance_frame`
 //! que evolui o jogo de forma 100% determinística para suportar rollback.
 
-use crate::entity::Entity;
+use crate::entity::{Entity, Shape};
 use crate::math::Vec2;
-use crate::physics::{CollisionSystem, FieldWalls, GameInput};
+use crate::physics::{CollisionSystem, FieldWalls, GameInput, Joint, JointId};
 use crate::physics::constants::{MIN_PENETRATION_THRESHOLD, SAFE_MOVE_FACTOR, SAFE_MOVE_FACTOR_SQ};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -76,7 +76,42 @@ pub struct GameState {
     /// Configuração do solver de física (carregada do Stadium)
     #[serde(default)]
     pub solver_settings: PhysicsSolverSettings,
+    
+    /// Próximo ID de entidade a ser gerado (garante IDs únicos e determinísticos)
+    #[serde(default = "default_next_entity_id")]
+    pub next_entity_id: u32,
+    
+    /// Próximo ID de joint a ser gerado
+    #[serde(default = "default_next_joint_id")]
+    pub next_joint_id: JointId,
+    
+    /// Joints (restrições físicas entre entidades)
+    #[serde(default)]
+    pub joints: Vec<Joint>,
+    
+    // ========================================================================
+    // COMMAND BUFFERS (não serializados - transientes dentro de um frame)
+    // ========================================================================
+    
+    /// Entidades aguardando spawn (processadas no final do frame)
+    #[serde(skip)]
+    pub pending_spawns: Vec<Entity>,
+    
+    /// IDs de entidades aguardando despawn (processadas no final do frame)
+    #[serde(skip)]
+    pub pending_despawns: Vec<u32>,
+    
+    /// Joints aguardando criação
+    #[serde(skip)]
+    pub pending_joint_spawns: Vec<Joint>,
+    
+    /// IDs de joints aguardando destruição
+    #[serde(skip)]
+    pub pending_joint_despawns: Vec<JointId>,
 }
+
+fn default_next_entity_id() -> u32 { 1 }
+fn default_next_joint_id() -> JointId { 1 }
 
 impl Default for GameState {
     fn default() -> Self {
@@ -100,12 +135,119 @@ impl GameState {
             global_vars: HashMap::new(),
             field,
             solver_settings: PhysicsSolverSettings::default(),
+            next_entity_id: 1,
+            next_joint_id: 1,
+            joints: Vec::new(),
+            pending_spawns: Vec::new(),
+            pending_despawns: Vec::new(),
+            pending_joint_spawns: Vec::new(),
+            pending_joint_despawns: Vec::new(),
         }
     }
     
-    /// Adiciona uma entidade ao jogo
+    /// Adiciona uma entidade ao jogo (diretamente, sem buffer)
     pub fn add_entity(&mut self, entity: Entity) {
         self.entities.push(entity);
+    }
+    
+    // ========================================================================
+    // COMMAND BUFFER API
+    // Métodos para spawn/despawn seguro durante simulação
+    // ========================================================================
+    
+    /// Gera um ID único para nova entidade (determinístico)
+    pub fn generate_entity_id(&mut self) -> u32 {
+        let id = self.next_entity_id;
+        self.next_entity_id += 1;
+        id
+    }
+    
+    /// Gera um ID único para novo joint (determinístico)
+    pub fn generate_joint_id(&mut self) -> JointId {
+        let id = self.next_joint_id;
+        self.next_joint_id += 1;
+        id
+    }
+    
+    /// Enfileira uma entidade para spawn no final do frame
+    /// Retorna o ID que será atribuído à entidade
+    pub fn queue_spawn(&mut self, mut entity: Entity) -> u32 {
+        let id = self.generate_entity_id();
+        entity.id = id;
+        self.pending_spawns.push(entity);
+        id
+    }
+    
+    /// Enfileira uma entidade para despawn no final do frame
+    pub fn queue_despawn(&mut self, entity_id: u32) {
+        if !self.pending_despawns.contains(&entity_id) {
+            self.pending_despawns.push(entity_id);
+        }
+    }
+    
+    /// Enfileira um joint para criação no final do frame
+    /// Retorna o ID que será atribuído ao joint
+    pub fn queue_joint_spawn(&mut self, mut joint: Joint) -> JointId {
+        let id = self.generate_joint_id();
+        joint.set_id(id);
+        self.pending_joint_spawns.push(joint);
+        id
+    }
+    
+    /// Enfileira um joint para destruição no final do frame
+    pub fn queue_joint_despawn(&mut self, joint_id: JointId) {
+        if !self.pending_joint_despawns.contains(&joint_id) {
+            self.pending_joint_despawns.push(joint_id);
+        }
+    }
+    
+    /// Processa todos os comandos pendentes (chamado no final do frame)
+    /// Ordem: despawns primeiro, depois spawns (evita colisões de ID)
+    pub fn process_commands(&mut self) {
+        // 1. Processa despawns de joints
+        for joint_id in self.pending_joint_despawns.drain(..) {
+            self.joints.retain(|j| j.id() != joint_id);
+        }
+        
+        // 2. Processa despawns de entidades
+        for entity_id in self.pending_despawns.drain(..) {
+            self.entities.retain(|e| e.id != entity_id);
+            // Remove joints conectados à entidade removida
+            self.joints.retain(|j| {
+                let (a, b) = j.entity_ids();
+                a != entity_id && b.map_or(true, |b_id| b_id != entity_id)
+            });
+        }
+        
+        // 3. Processa spawns de joints
+        for joint in self.pending_joint_spawns.drain(..) {
+            self.joints.push(joint);
+        }
+        
+        // 4. Processa spawns de entidades
+        for entity in self.pending_spawns.drain(..) {
+            self.entities.push(entity);
+        }
+    }
+    
+    /// Busca entidade por ID
+    pub fn get_entity(&self, id: u32) -> Option<&Entity> {
+        self.entities.iter().find(|e| e.id == id)
+    }
+    
+    /// Busca entidade mutável por ID
+    pub fn get_entity_mut(&mut self, id: u32) -> Option<&mut Entity> {
+        self.entities.iter_mut().find(|e| e.id == id)
+    }
+    
+    /// Busca joint por ID
+    pub fn get_joint(&self, id: JointId) -> Option<&Joint> {
+        self.joints.iter().find(|j| j.id() == id)
+    }
+    
+    /// Busca joint mutável por ID
+    pub fn get_joint_mut(&mut self, id: JointId) -> Option<&mut Joint> {
+        self.joints.iter_mut().find(|j| j.id() == id)
     }
     
     /// Define uma variável global
@@ -153,6 +295,165 @@ impl GameState {
         
         hasher.finish()
     }
+}
+
+// ============================================================================
+// JOINT RESOLUTION
+// ============================================================================
+
+/// Resolve todas as restrições de joints no estado atual.
+/// Chamada a cada sub-step para garantir estabilidade.
+fn resolve_joints(state: &mut GameState) {
+    // Itera sobre joints e aplica correções
+    for joint in state.joints.iter() {
+        let (entity_a_id, entity_b_id) = joint.entities();
+        
+        // Encontra índices das entidades
+        let idx_a = state.entities.iter().position(|e| e.id == entity_a_id);
+        let idx_b = state.entities.iter().position(|e| e.id == entity_b_id);
+        
+        // Se alguma entidade não existir, pula este joint
+        let (idx_a, idx_b) = match (idx_a, idx_b) {
+            (Some(a), Some(b)) => (a, b),
+            _ => continue,
+        };
+        
+        // Garante que idx_a < idx_b para split_at_mut funcionar
+        let (idx_a, idx_b, swapped) = if idx_a < idx_b {
+            (idx_a, idx_b, false)
+        } else {
+            (idx_b, idx_a, true)
+        };
+        
+        // Split para acesso mutável simultâneo
+        let (left, right) = state.entities.split_at_mut(idx_b);
+        let (e_a, e_b) = if swapped {
+            (&mut right[0], &mut left[idx_a])
+        } else {
+            (&mut left[idx_a], &mut right[0])
+        };
+        
+        match joint {
+            Joint::Distance { length, stiffness, .. } => {
+                resolve_distance_joint(e_a, e_b, *length, *stiffness);
+            }
+            Joint::Weld { local_offset, angle_offset, .. } => {
+                resolve_weld_joint(e_a, e_b, *local_offset, *angle_offset);
+            }
+            Joint::Revolute { local_anchor_a, local_anchor_b, .. } => {
+                resolve_revolute_joint(e_a, e_b, *local_anchor_a, *local_anchor_b);
+            }
+        }
+    }
+}
+
+/// Resolve um DistanceJoint (mola/corda rígida).
+fn resolve_distance_joint(e_a: &mut Entity, e_b: &mut Entity, target_length: f32, stiffness: f32) {
+    let delta = e_b.pos - e_a.pos;
+    let current_length = delta.length();
+    
+    // Evita divisão por zero
+    if current_length < 0.0001 {
+        return;
+    }
+    
+    let error = current_length - target_length;
+    let normal = delta / current_length;
+    
+    // Calcula correção ponderada pela massa inversa
+    let inv_mass_a = if e_a.mass > 0.0 { 1.0 / e_a.mass } else { 0.0 };
+    let inv_mass_b = if e_b.mass > 0.0 { 1.0 / e_b.mass } else { 0.0 };
+    let total_inv_mass = inv_mass_a + inv_mass_b;
+    
+    if total_inv_mass < 0.0001 {
+        return; // Ambas entidades são estáticas
+    }
+    
+    let correction = normal * error * stiffness;
+    
+    // Aplica correção proporcional à massa inversa
+    e_a.pos += correction * (inv_mass_a / total_inv_mass);
+    e_b.pos -= correction * (inv_mass_b / total_inv_mass);
+}
+
+/// Resolve um WeldJoint (soldagem - mantém offset relativo fixo).
+fn resolve_weld_joint(e_a: &mut Entity, e_b: &mut Entity, local_offset: Vec2, angle_offset: f32) {
+    // Transforma o offset local de A para world space
+    let cos_a = e_a.rotation.cos();
+    let sin_a = e_a.rotation.sin();
+    let world_offset = Vec2::new(
+        local_offset.x * cos_a - local_offset.y * sin_a,
+        local_offset.x * sin_a + local_offset.y * cos_a,
+    );
+    
+    let target_pos = e_a.pos + world_offset;
+    let target_rot = e_a.rotation + angle_offset;
+    
+    // Calcula correção de posição
+    let pos_error = target_pos - e_b.pos;
+    let rot_error = normalize_angle(target_rot - e_b.rotation);
+    
+    // Correção proporcional à massa inversa
+    let inv_mass_a = if e_a.mass > 0.0 { 1.0 / e_a.mass } else { 0.0 };
+    let inv_mass_b = if e_b.mass > 0.0 { 1.0 / e_b.mass } else { 0.0 };
+    let total_inv_mass = inv_mass_a + inv_mass_b;
+    
+    if total_inv_mass > 0.0001 {
+        // Move B para posição alvo (ponderado por massa)
+        e_b.pos += pos_error * (inv_mass_b / total_inv_mass);
+        e_a.pos -= pos_error * (inv_mass_a / total_inv_mass);
+    }
+    
+    // Corrige rotação se não for fixa
+    if !e_b.fixed_rotation {
+        e_b.rotation += rot_error * 0.5; // Correção suave
+    }
+}
+
+/// Resolve um RevoluteJoint (dobradiça - âncoras devem coincidir).
+fn resolve_revolute_joint(
+    e_a: &mut Entity, 
+    e_b: &mut Entity, 
+    local_anchor_a: Vec2, 
+    local_anchor_b: Vec2
+) {
+    // Converte âncoras locais para world space
+    let cos_a = e_a.rotation.cos();
+    let sin_a = e_a.rotation.sin();
+    let world_anchor_a = e_a.pos + Vec2::new(
+        local_anchor_a.x * cos_a - local_anchor_a.y * sin_a,
+        local_anchor_a.x * sin_a + local_anchor_a.y * cos_a,
+    );
+    
+    let cos_b = e_b.rotation.cos();
+    let sin_b = e_b.rotation.sin();
+    let world_anchor_b = e_b.pos + Vec2::new(
+        local_anchor_b.x * cos_b - local_anchor_b.y * sin_b,
+        local_anchor_b.x * sin_b + local_anchor_b.y * cos_b,
+    );
+    
+    // Erro entre âncoras
+    let error = world_anchor_a - world_anchor_b;
+    
+    // Correção proporcional à massa inversa
+    let inv_mass_a = if e_a.mass > 0.0 { 1.0 / e_a.mass } else { 0.0 };
+    let inv_mass_b = if e_b.mass > 0.0 { 1.0 / e_b.mass } else { 0.0 };
+    let total_inv_mass = inv_mass_a + inv_mass_b;
+    
+    if total_inv_mass > 0.0001 {
+        // Move entidades para alinhar âncoras
+        e_a.pos -= error * (inv_mass_a / total_inv_mass);
+        e_b.pos += error * (inv_mass_b / total_inv_mass);
+    }
+}
+
+/// Normaliza um ângulo para o range [-π, π].
+#[inline]
+fn normalize_angle(mut angle: f32) -> f32 {
+    use std::f32::consts::PI;
+    while angle > PI { angle -= 2.0 * PI; }
+    while angle < -PI { angle += 2.0 * PI; }
+    angle
 }
 
 /// Função pura de avanço de frame - NÚCLEO DETERMINÍSTICO
@@ -203,12 +504,14 @@ pub fn advance_frame_with_script(
         if i >= 64 { break; }
         
         let vel_sq = entity.vel.length_squared();
-        let safe_dist_sq = entity.radius * entity.radius * SAFE_MOVE_FACTOR_SQ;
+        // Usa bounding_radius para cálculo seguro de sub-steps (funciona para qualquer Shape)
+        let bounding_r = entity.bounding_radius();
+        let safe_dist_sq = bounding_r * bounding_r * SAFE_MOVE_FACTOR_SQ;
         
         if vel_sq > safe_dist_sq {
             // Só calcula sqrt quando necessário
             let vel = vel_sq.sqrt();
-            let safe_dist = entity.radius * SAFE_MOVE_FACTOR;
+            let safe_dist = bounding_r * SAFE_MOVE_FACTOR;
             let substeps = ((vel / safe_dist).ceil() as usize).min(max_substeps);
             entity_substeps[i] = substeps as u8;
             if substeps > global_max_substeps {
@@ -237,10 +540,18 @@ pub fn advance_frame_with_script(
                 let mut deepest_normal = Vec2::ZERO;
                 let mut deepest_bounciness = 0.5;
                 
+                // Extrai o raio para colisões com paredes (Shape::Circle) ou usa bounding para Box
+                // NOTA: Colisão shape-segment para Box será implementada em v2
+                // Por enquanto, usa bounding_radius como aproximação para boxes
+                let collision_radius = match &entity.shape {
+                    Shape::Circle { radius } => *radius,
+                    Shape::Box { .. } => entity.bounding_radius(),
+                };
+                
                 // Colisões com segmentos
                 for segment in &state.field.segments {
                     if let Some((penetration, normal)) = CollisionSystem::circle_segment_filtered(
-                        entity.pos, entity.radius, entity.c_group, entity.c_mask,
+                        entity.pos, collision_radius, entity.c_group, entity.c_mask,
                         segment,
                     ) {
                         if penetration > deepest_penetration {
@@ -254,7 +565,7 @@ pub fn advance_frame_with_script(
                 // Colisões com círculos estáticos
                 for circle in &state.field.circles {
                     if let Some((penetration, normal)) = CollisionSystem::circle_collider_filtered(
-                        entity.pos, entity.radius, entity.c_group, entity.c_mask,
+                        entity.pos, collision_radius, entity.c_group, entity.c_mask,
                         circle,
                     ) {
                         if penetration > deepest_penetration {
@@ -286,9 +597,10 @@ pub fn advance_frame_with_script(
                 let e1 = &mut left[i];
                 let e2 = &mut right[0];
                 
-                if let Some((penetration, normal)) = CollisionSystem::circle_circle_filtered(
-                    e1.pos, e1.radius, e1.c_group, e1.c_mask,
-                    e2.pos, e2.radius, e2.c_group, e2.c_mask,
+                // Usa shape_shape_filtered para colisão genérica (Circle-Circle, Circle-Box, Box-Box)
+                if let Some((penetration, normal)) = CollisionSystem::shape_shape_filtered(
+                    e1.pos, &e1.shape, e1.rotation, e1.c_group, e1.c_mask,
+                    e2.pos, &e2.shape, e2.rotation, e2.c_group, e2.c_mask,
                 ) {
                     let avg_restitution = (e1.restitution + e2.restitution) * 0.5;
                     CollisionSystem::resolve_collision(
@@ -299,6 +611,9 @@ pub fn advance_frame_with_script(
                 }
             }
         }
+        
+        // Resolve joints (constraints) a cada sub-step
+        resolve_joints(state);
     }
     
     // 4. Aplica damping (uma vez por frame, após toda integração)
@@ -318,6 +633,9 @@ pub fn advance_frame_with_script(
             }
         }
     }
+    
+    // 6. Processa command buffer (spawns/despawns pendentes)
+    state.process_commands();
 }
 
 /// Simula múltiplos frames no futuro (para extrapolação visual)
@@ -401,7 +719,122 @@ mod tests {
         advance_frame(&mut state, &inputs);
         
         // As entidades devem ter colidido e se afastado
+        // Usa bounding_radius() para verificação genérica
         let dist = (state.entities[1].pos - state.entities[0].pos).length();
-        assert!(dist >= state.entities[0].radius + state.entities[1].radius - 0.1);
+        let min_dist = state.entities[0].bounding_radius() + state.entities[1].bounding_radius();
+        assert!(dist >= min_dist - 0.1);
+    }
+    
+    #[test]
+    fn test_command_buffer_spawn() {
+        let mut state = GameState::new();
+        
+        // Enfileira spawn
+        let entity = Entity::new_dynamic(0, Vec2::new(100.0, 100.0), 10.0, 1.0, 1, 0xFFFFFFFF);
+        let id = state.queue_spawn(entity);
+        
+        // Entidade ainda não existe nas entities
+        assert_eq!(state.entities.len(), 0);
+        assert_eq!(state.pending_spawns.len(), 1);
+        
+        // Processa comandos
+        state.process_commands();
+        
+        // Agora existe
+        assert_eq!(state.entities.len(), 1);
+        assert_eq!(state.entities[0].id, id);
+        assert_eq!(state.pending_spawns.len(), 0);
+    }
+    
+    #[test]
+    fn test_command_buffer_despawn() {
+        let mut state = GameState::new();
+        
+        // Adiciona entidade diretamente
+        let mut entity = Entity::new_dynamic(0, Vec2::new(100.0, 100.0), 10.0, 1.0, 1, 0xFFFFFFFF);
+        entity.id = 42;
+        state.add_entity(entity);
+        
+        assert_eq!(state.entities.len(), 1);
+        
+        // Enfileira despawn
+        state.queue_despawn(42);
+        
+        // Ainda existe
+        assert_eq!(state.entities.len(), 1);
+        
+        // Processa comandos
+        state.process_commands();
+        
+        // Agora removida
+        assert_eq!(state.entities.len(), 0);
+    }
+    
+    #[test]
+    fn test_entity_id_generation() {
+        let mut state = GameState::new();
+        
+        let id1 = state.generate_entity_id();
+        let id2 = state.generate_entity_id();
+        let id3 = state.generate_entity_id();
+        
+        // IDs devem ser únicos e sequenciais
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 2);
+        assert_eq!(id3, 3);
+    }
+    
+    #[test]
+    fn test_distance_joint() {
+        let mut state = GameState::new();
+        
+        // Cria duas entidades
+        let mut e1 = Entity::new_dynamic(1, Vec2::new(0.0, 0.0), 10.0, 1.0, 1, 0xFFFFFFFF);
+        let mut e2 = Entity::new_dynamic(2, Vec2::new(100.0, 0.0), 10.0, 1.0, 1, 0xFFFFFFFF);
+        
+        state.add_entity(e1);
+        state.add_entity(e2);
+        
+        // Cria joint de distância (alvo: 50 unidades)
+        let joint = Joint::distance(1, 1, 2, 50.0);
+        state.joints.push(joint);
+        
+        let inputs = FrameInput::new();
+        
+        // Roda alguns frames para o joint resolver
+        for _ in 0..100 {
+            advance_frame(&mut state, &inputs);
+        }
+        
+        // As entidades devem estar a ~50 unidades de distância
+        let dist = (state.entities[1].pos - state.entities[0].pos).length();
+        assert!((dist - 50.0).abs() < 5.0, "Distance was {} expected ~50", dist);
+    }
+    
+    #[test]
+    fn test_joint_despawn_with_entity() {
+        let mut state = GameState::new();
+        
+        // Cria duas entidades
+        let mut e1 = Entity::new_dynamic(0, Vec2::new(0.0, 0.0), 10.0, 1.0, 1, 0xFFFFFFFF);
+        let mut e2 = Entity::new_dynamic(0, Vec2::new(50.0, 0.0), 10.0, 1.0, 1, 0xFFFFFFFF);
+        e1.id = 1;
+        e2.id = 2;
+        state.add_entity(e1);
+        state.add_entity(e2);
+        
+        // Cria joint entre elas
+        let joint = Joint::distance(1, 1, 2, 50.0);
+        state.joints.push(joint);
+        
+        assert_eq!(state.joints.len(), 1);
+        
+        // Remove entidade 1
+        state.queue_despawn(1);
+        state.process_commands();
+        
+        // Joint também deve ter sido removido
+        assert_eq!(state.joints.len(), 0);
+        assert_eq!(state.entities.len(), 1);
     }
 }

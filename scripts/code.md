@@ -1,6 +1,6 @@
 # Rust code snapshot
 
-Gerado em: 2026-02-28T19:26:10.025Z
+Gerado em: 2026-03-01T17:34:49.449Z
 
 ## src/stadium.rs
 
@@ -30,6 +30,9 @@ pub struct Stadium {
 
     #[serde(default = "default_goal_height")]
     pub goal_height: f32,
+
+    #[serde(default)]
+    pub physics_solver: PhysicsSolverConfig,
 
     #[serde(default)]
     pub ball: BallConfigJson,
@@ -91,6 +94,28 @@ fn default_ball_damping() -> f32 { 0.99 }
 fn default_ball_max_speed() -> f32 { 15.0 }
 fn default_ball_bounciness() -> f32 { 0.5 }
 fn default_ball_color() -> String { "#ffffff".to_string() }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhysicsSolverConfig {
+
+    #[serde(default = "default_collision_iterations")]
+    pub collision_iterations: u8,
+
+    #[serde(default = "default_max_substeps")]
+    pub max_substeps: u8,
+}
+
+impl Default for PhysicsSolverConfig {
+    fn default() -> Self {
+        Self {
+            collision_iterations: default_collision_iterations(),
+            max_substeps: default_max_substeps(),
+        }
+    }
+}
+
+fn default_collision_iterations() -> u8 { 3 }
+fn default_max_substeps() -> u8 { 8 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerConfigJson {
@@ -272,6 +297,8 @@ pub struct BakedStadium {
 
     pub bg_color: String,
 
+    pub physics_solver: PhysicsSolverConfig,
+
     pub physics_colliders: FieldWalls,
 
     pub render_shapes: Vec<RenderShape>,
@@ -451,7 +478,7 @@ impl Stadium {
             goal_width: self.goal_width,
             goal_height: self.goal_height,
             bg_color: self.bg_color.clone(),
-
+            physics_solver: self.physics_solver.clone(),
             physics_colliders: FieldWalls {
                 segments,
                 circles,
@@ -616,6 +643,7 @@ impl Stadium {
     }
 }
 
+#[allow(dead_code)]
 fn hex_to_rgba(hex: &str) -> [f32; 4] {
     let hex = hex.trim_start_matches('#');
 
@@ -714,8 +742,8 @@ mod tests {
 ## src/wasm_api.rs
 
 ```rust
-use crate::game_state::{advance_frame, simulate_future, FrameInput, GameState};
-use crate::network::{ConnectionState, NetworkManager};
+use crate::game_state::{advance_frame_with_script, simulate_future_with_script, FrameInput, GameState};
+use crate::network::{AdvanceResult, ConnectionState, NetworkManager};
 use crate::physics::{FieldWalls, GameInput};
 use crate::stadium::{BakedStadium, RenderShape, Stadium};
 
@@ -735,6 +763,8 @@ pub struct RustballGame {
 
     stadium: Option<BakedStadium>,
 
+    game_script: Option<String>,
+
     network: NetworkManager,
 
     local_input: u8,
@@ -745,11 +775,19 @@ pub struct RustballGame {
 
     offline_mode: bool,
 
+    previous_connection_state: ConnectionState,
+
     input_delay_frames: u8,
 
     input_buffer: Vec<u8>,
 
     input_buffer_index: usize,
+
+    waiting_for_peer_count: u32,
+
+    recent_rollback_count: u32,
+
+    timing_adjustment_ms: f32,
 }
 
 #[wasm_bindgen]
@@ -768,14 +806,19 @@ impl RustballGame {
             walls,
 
             stadium: None,
+            game_script: None,
             network: NetworkManager::new(),
             local_input: 0,
             extrapolation_ms: 50.0,
             accumulated_time: 0.0,
             offline_mode: true,
+            previous_connection_state: ConnectionState::Disconnected,
             input_delay_frames: 0,
             input_buffer: vec![0; 20],
             input_buffer_index: 0,
+            waiting_for_peer_count: 0,
+            recent_rollback_count: 0,
+            timing_adjustment_ms: 0.0,
         }
     }
 
@@ -789,12 +832,116 @@ impl RustballGame {
         self.walls = baked.physics_colliders.clone();
 
         self.game_state = GameState::new();
+        self.game_state.field = baked.physics_colliders.clone();
+
+        self.game_state.solver_settings.collision_iterations = baked.physics_solver.collision_iterations;
+        self.game_state.solver_settings.max_substeps = baked.physics_solver.max_substeps;
 
         self.network.update_game_config(baked.physics_colliders.clone());
 
         self.stadium = Some(baked);
 
         Ok(())
+    }
+
+    #[wasm_bindgen]
+    pub fn load_game_script(&mut self, script: &str) -> Result<(), JsValue> {
+
+        let mut engine = crate::scripting::ScriptEngine::new()
+            .map_err(|e| JsValue::from_str(&format!("Failed to create script engine: {}", e)))?;
+
+        let inputs = FrameInput::new();
+        engine.on_tick(&mut self.game_state, &inputs, script)
+            .map_err(|e| JsValue::from_str(&format!("Script error: {}", e)))?;
+
+        self.game_script = Some(script.to_string());
+
+        self.network.set_game_script(script.to_string());
+
+        web_sys::console::log_1(&format!("✅ Game script loaded ({} bytes)", script.len()).into());
+
+        Ok(())
+    }
+
+    #[wasm_bindgen]
+    pub fn set_peer_spawn_config(&mut self, entity_id: u32, x: f32, y: f32,
+                                  radius: f32, mass: f32, color: u32, controller_id: u32,
+                                  c_group: u32, c_mask: u32) {
+        self.network.set_peer_spawn_config(
+            entity_id, x, y, radius, mass, color, controller_id as usize, c_group, c_mask
+        );
+    }
+
+    #[wasm_bindgen]
+    pub fn get_game_script(&self) -> Option<String> {
+        self.game_script.clone()
+    }
+
+    #[wasm_bindgen]
+    pub fn get_global_var(&self, key: &str) -> f32 {
+        if self.offline_mode {
+            self.game_state.global_vars.get(key).copied().unwrap_or(0.0)
+        } else {
+            self.network.game_state().global_vars.get(key).copied().unwrap_or(0.0)
+        }
+    }
+
+    #[wasm_bindgen]
+    pub fn add_entity(
+        &mut self,
+        id: u32,
+        x: f32,
+        y: f32,
+        radius: f32,
+        mass: f32,
+        color: u32,
+        controller_id: i32,
+        c_group: u32,
+        c_mask: u32,
+    ) {
+        use crate::entity::Entity;
+        use crate::math::Vec2;
+
+        let mut entity = Entity::new_dynamic(
+            id,
+            Vec2::new(x, y),
+            radius,
+            mass,
+            c_group,
+            c_mask,
+        );
+
+        entity.set_color(color);
+
+        if controller_id >= 0 {
+            entity.set_controller(controller_id as usize);
+            entity.set_physics(0.5, 0.96, 5.0, 0.1);
+        } else {
+            entity.set_physics(0.7, 0.99, 15.0, 0.0);
+        }
+
+        self.game_state.add_entity(entity);
+    }
+
+    #[wasm_bindgen]
+    pub fn set_global_var(&mut self, key: &str, value: f32) {
+        self.game_state.set_global_var(key.to_string(), value);
+    }
+
+    #[wasm_bindgen]
+    pub fn set_entity_physics(&mut self, id: u32, restitution: f32, damping: f32, max_speed: f32, acceleration: f32) {
+        if let Some(entity) = self.game_state.entities.iter_mut().find(|e| e.id == id) {
+            entity.set_physics(restitution, damping, max_speed, acceleration);
+        }
+    }
+
+    #[wasm_bindgen]
+    pub fn entity_count(&self) -> usize {
+        if self.offline_mode {
+            self.game_state.entities.len()
+        } else {
+            self.network.game_state().entities.len()
+        }
     }
 
     #[wasm_bindgen]
@@ -831,12 +978,30 @@ impl RustballGame {
     }
 
     #[wasm_bindgen]
-    pub async fn connect(&mut self, signaling_url: &str, room_id: &str) -> Result<(), JsValue> {
+    pub async fn create_room(&mut self, signaling_url: &str, room_id: &str) -> Result<(), JsValue> {
+
+        self.network.sync_game_state(&self.game_state);
+
         self.offline_mode = false;
         self.network
-            .connect(signaling_url, room_id)
+            .create_room(signaling_url, room_id)
             .await
             .map_err(|e| JsValue::from_str(&e))
+    }
+
+    #[wasm_bindgen]
+    pub async fn join_room(&mut self, signaling_url: &str, room_id: &str) -> Result<(), JsValue> {
+        self.offline_mode = false;
+        self.network
+            .join_room(signaling_url, room_id)
+            .await
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    #[wasm_bindgen]
+    pub async fn connect(&mut self, signaling_url: &str, room_id: &str) -> Result<(), JsValue> {
+
+        self.create_room(signaling_url, room_id).await
     }
 
     #[wasm_bindgen]
@@ -913,55 +1078,88 @@ impl RustballGame {
 
         let mut frame_input = FrameInput::new();
         frame_input.set_input(0, GameInput::new(delayed_input));
-        advance_frame(
+        advance_frame_with_script(
             &mut self.game_state,
             &frame_input,
+            self.game_script.as_deref(),
         );
     }
 
     fn tick_online(&mut self) {
-
         let state = self.network.connection_state();
 
         if state == ConnectionState::Connected {
 
-            self.input_buffer[self.input_buffer_index] = self.local_input;
+            let _ = self.network.advance_game(self.local_input);
+        } else if state == ConnectionState::WaitingForPeer {
 
-            let delay = self.input_delay_frames as usize;
-            let buffer_size = self.input_buffer.len();
-            let delayed_index = if delay >= buffer_size {
-                self.input_buffer_index
-            } else {
-                (self.input_buffer_index + buffer_size - delay) % buffer_size
-            };
-
-            let delayed_input = self.input_buffer[delayed_index];
-
-            self.input_buffer_index = (self.input_buffer_index + 1) % buffer_size;
-
-            if let Err(_e) = self.network.advance_game(delayed_input) {
-            }
+            self.tick_host_solo();
         }
+
+    }
+
+    fn tick_host_solo(&mut self) {
+
+        self.input_buffer[self.input_buffer_index] = self.local_input;
+
+        let delay = self.input_delay_frames as usize;
+        let buffer_size = self.input_buffer.len();
+        let delayed_index = if delay >= buffer_size {
+            self.input_buffer_index
+        } else {
+            (self.input_buffer_index + buffer_size - delay) % buffer_size
+        };
+
+        let delayed_input = self.input_buffer[delayed_index];
+
+        self.input_buffer_index = (self.input_buffer_index + 1) % buffer_size;
+
+        let mut frame_input = FrameInput::new();
+        frame_input.set_input(0, GameInput::new(delayed_input));
+
+        frame_input.set_input(1, GameInput::default());
+
+        advance_frame_with_script(
+            &mut self.game_state,
+            &frame_input,
+            self.game_script.as_deref(),
+        );
+
+        self.network.sync_game_state(&self.game_state);
     }
 
     #[wasm_bindgen]
-    pub fn poll_network(&mut self) {
+    pub fn poll_network(&mut self) -> bool {
         if !self.offline_mode {
             let state = self.network.update();
+            let prev_state = self.previous_connection_state;
 
-            match state {
-                ConnectionState::WaitingForPeer => {
-                }
-                ConnectionState::EstablishingP2P => {
-                }
-                ConnectionState::Synchronizing => {
-                }
-                ConnectionState::Connected => {
+            let should_reset =
 
-                }
-                _ => {}
+                (prev_state == ConnectionState::WaitingForPeer &&
+                 state == ConnectionState::EstablishingP2P) ||
+
+                (state == ConnectionState::Connected &&
+                 prev_state != ConnectionState::Connected);
+
+            if should_reset {
+                let old_acc = self.accumulated_time;
+                self.accumulated_time = 0.0;
+                self.waiting_for_peer_count = 0;
+                self.recent_rollback_count = 0;
+                self.timing_adjustment_ms = 0.0;
+
+                web_sys::console::log_1(&format!(
+                    "[TIMING] ACCUMULATOR_RESET old={:.2}ms {:?}->{:?}",
+                    old_acc, prev_state, state
+                ).into());
+                self.previous_connection_state = state;
+                return true;
             }
+
+            self.previous_connection_state = state;
         }
+        false
     }
 
     #[wasm_bindgen]
@@ -974,12 +1172,7 @@ impl RustballGame {
 
         let base_frames_ahead = (self.extrapolation_ms / 16.666).ceil() as u32;
 
-        let frames_ahead = if self.offline_mode {
-            base_frames_ahead
-        } else {
-
-            base_frames_ahead + self.network.ggrs_input_delay() as u32
-        };
+        let frames_ahead = base_frames_ahead;
 
         let display_state = if frames_ahead > 0 {
             if self.offline_mode {
@@ -987,26 +1180,24 @@ impl RustballGame {
                 let mut future_input = FrameInput::new();
                 future_input.set_input(0, GameInput::new(self.local_input));
 
-                simulate_future(
+                simulate_future_with_script(
                     state,
                     &future_input,
                     frames_ahead,
+                    self.game_script.as_deref(),
                 )
             } else {
 
                 let mut future_input = self.network.last_inputs();
 
-                if let Some(local_handle) = self.network.local_player_handle() {
-                    future_input.set_input(local_handle, GameInput::new(self.local_input));
-                } else {
+                let local_handle = self.network.local_player_handle().unwrap_or(0);
+                future_input.set_input(local_handle, GameInput::new(self.local_input));
 
-                    future_input.set_input(0, GameInput::new(self.local_input));
-                }
-
-                simulate_future(
+                simulate_future_with_script(
                     state,
                     &future_input,
                     frames_ahead,
+                    self.game_script.as_deref(),
                 )
             }
         } else {
@@ -1026,11 +1217,6 @@ impl RustballGame {
     }
 
     #[wasm_bindgen]
-    pub fn score(&self) -> String {
-        "0-0".to_string()
-    }
-
-    #[wasm_bindgen]
     pub fn field_width(&self) -> f32 {
         self.walls.field_width
     }
@@ -1038,21 +1224,6 @@ impl RustballGame {
     #[wasm_bindgen]
     pub fn field_height(&self) -> f32 {
         self.walls.field_height
-    }
-
-    #[wasm_bindgen]
-    pub fn goal_width(&self) -> f32 {
-        10.0
-    }
-
-    #[wasm_bindgen]
-    pub fn goal_height(&self) -> f32 {
-        140.0
-    }
-
-    #[wasm_bindgen]
-    pub fn kick_radius(&self) -> f32 {
-        40.0
     }
 
     #[wasm_bindgen]
@@ -1066,7 +1237,6 @@ impl RustballGame {
 
     #[wasm_bindgen]
     pub fn get_ping(&self) -> i32 {
-        web_sys::console::log_1(&format!("get_ping: offline_mode = {}", self.offline_mode).into());
 
         if self.offline_mode {
             return -1;
@@ -1075,11 +1245,11 @@ impl RustballGame {
         match self.network.get_ping() {
             Some(ping) => {
                 let ping_i32 = ping as i32;
-                web_sys::console::log_1(&format!("get_ping: retornando {}ms", ping_i32).into());
+
                 ping_i32
             },
             None => {
-                web_sys::console::log_1(&"get_ping: network.get_ping() retornou None".into());
+
                 -1
             }
         }
@@ -1127,6 +1297,7 @@ struct StadiumVisuals {
     shapes: Vec<RenderShape>,
 }
 
+#[allow(dead_code)]
 fn rgba_to_hex(rgba: &[f32; 4]) -> String {
     let r = (rgba[0] * 255.0) as u8;
     let g = (rgba[1] * 255.0) as u8;
@@ -1145,6 +1316,8 @@ pub struct RenderState {
 
     colors: Vec<u32>,
 
+    controller_ids: Vec<i32>,
+
     tick: u32,
 }
 
@@ -1156,13 +1329,16 @@ impl RenderState {
         let mut positions = Vec::with_capacity(count * 2);
         let mut radii = Vec::with_capacity(count);
         let mut colors = Vec::with_capacity(count);
+        let mut controller_ids = Vec::with_capacity(count);
 
         for entity in &state.entities {
             ids.push(entity.id);
             positions.push(entity.pos.x);
             positions.push(entity.pos.y);
-            radii.push(entity.radius);
+
+            radii.push(entity.bounding_radius());
             colors.push(entity.color);
+            controller_ids.push(entity.controller_id.map(|c| c as i32).unwrap_or(-1));
         }
 
         Self {
@@ -1170,6 +1346,7 @@ impl RenderState {
             positions,
             radii,
             colors,
+            controller_ids,
             tick: state.tick,
         }
     }
@@ -1206,6 +1383,11 @@ impl RenderState {
     #[wasm_bindgen]
     pub fn entity_color(&self, i: usize) -> u32 {
         self.colors.get(i).copied().unwrap_or(0xFFFFFFFF)
+    }
+
+    #[wasm_bindgen]
+    pub fn entity_controller_id(&self, i: usize) -> i32 {
+        self.controller_ids.get(i).copied().unwrap_or(-1)
     }
 
     #[wasm_bindgen]

@@ -1,95 +1,101 @@
-# 🏗️ Rustball - System Architecture & Codebase Map
+# 🏗️ Vector Flow - System Architecture & Codebase Map
 
-Este documento descreve a estrutura de diretórios, as responsabilidades dos módulos e o fluxo de execução (Pipeline) entre o Frontend (JavaScript) e o Core Lógico (Rust/WASM) do Rustball. Ele serve como o mapa principal para navegação e manutenção do código-fonte.
+Este documento descreve a estrutura de diretórios, as responsabilidades dos módulos e o fluxo de execução (Pipeline) do **Vector Flow**.
+Diferente de um jogo monolítico, o Vector Flow é arquitetado como uma **Engine de Jogo Multiplayer P2P Genérica**.
 
 ## 1. Visão Geral Arquitetural
 
-O Rustball adota um padrão de arquitetura de **Separação de Preocupações Estrita (Strict Separation of Concerns)** na fronteira da linguagem:
+O sistema adota um padrão de arquitetura em três camadas estritas:
 
-* **O Cérebro (Rust/WASM):** Único responsável pelo estado do jogo, passagem do tempo (Fixed Timestep), matemática de colisões e sincronização de rede (Rollback). É cego para cores, texturas ou pixels.
-* **A Interface (JavaScript/HTML5):** Funciona estritamente como um terminal "burro". Captura entradas do usuário (teclado) e desenha primitivas visuais no Canvas baseadas nos arrays de dados crus recebidos do WASM. Não toma nenhuma decisão lógica.
+1.  **Core Engine (Rust/WASM):** O "Kernel" do sistema. Gerencia o Fixed Timestep (60Hz), o Rollback Netcode (GGRS), a Física Determinística e o gerenciamento de Entidades Genéricas. É agnóstico às regras do jogo.
+2.  **Scripting Layer (Lua Embedded):** O "Cérebro" do Gameplay. Uma VM Lua leve (via `mlua` ou similar) roda dentro do Rust. Ela define as regras do jogo (ex: "Se colidir com X, marque gol" ou "Se colidir com Y, cause dano"). O estado da VM Lua é salvo e restaurado durante o Rollback.
+3.  **Presentation Layer (JavaScript/Canvas):** O "Terminal". Apenas renderiza formas geométricas baseadas no estado atual e captura inputs brutos.
+
+
 
 ---
 
 ## 2. Estrutura de Diretórios
 
-O projeto segue um monorepo que divide claramente a camada de simulação da camada de apresentação.
+O projeto segue um monorepo organizado para separar a infraestrutura da lógica de script.
 
 ```text
-rustball/
-├── Cargo.toml           # Dependências do Rust (ggrs, matchbox, wasm-bindgen, serde)
-├── src/                 # Código-fonte Rust (Simulação e Rede)
-│   ├── lib.rs           # Ponto de entrada e declaração de módulos públicos
-│   ├── wasm_api.rs      # A "Ponte" FFI (Foreign Function Interface) para o JavaScript
-│   ├── network.rs       # Gerenciamento do GGRS (Rollback) e Matchbox (WebRTC P2P)
-│   ├── game_state.rs    # Estrutura do estado, Snapshots e função advance_frame
-│   ├── physics.rs       # Motor de colisão puramente matemático e determinístico
-│   └── math.rs          # Estruturas vetoriais (Vec2) otimizadas
-├── web/                 # Código-fonte Frontend (Apresentação e Input)
-│   ├── index.html       # UI, Canvas e painel de conexão
-│   └── game.js          # Loop de renderização e captura de eventos do DOM
-└── pkg/                 # (Gerado) Código compilado via wasm-pack
+vector_flow/
+├── Cargo.toml           # Dependências (ggrs, matchbox, mlua, serde)
+├── src/                 # Código-fonte Rust (Engine)
+│   ├── lib.rs           # Exports e Entry Point
+│   ├── wasm_api.rs      # Ponte FFI e Controle de Tempo
+│   ├── network.rs       # Gerenciamento de Sessão GGRS e WebRTC
+│   ├── game_state.rs    # Gerenciador de Entidades e Snapshotting da VM Lua
+│   ├── physics.rs       # Motor de Colisão (Broadphase/Narrowphase) e Filtros
+│   ├── entity.rs        # Definição de Generic RigidBody (Pos, Vel, Mass, Shape)
+│   ├── scripting.rs     # Integração com Lua e definição de Hooks
+│   ├── stadium.rs       # Parser de Mapas (JSON) e Baking Geométrico
+│   └── math.rs          # Vetores e Matemática Determinística
+├── web/                 # Frontend e Assets
+│   ├── game.js          # Renderer Genérico e Input Capture
+│   ├── maps/            # JSONs de definição de cenários
+│   └── scripts/         # Scripts Lua (.lua) dos modos de jogo (ex: soccer.lua, shooter.lua)
+└── pkg/                 # Binário WASM compilado
 
 ```
-
-*(Nota: O sistema de parsing e construção de estádios é omitido aqui e detalhado no documento `MAP_SYSTEM.md`).*
 
 ---
 
 ## 3. Responsabilidades dos Módulos (Rust Core)
 
-Cada arquivo no Core possui fronteiras muito bem definidas para garantir que a rede não quebre a física e vice-versa.
-
-* **`wasm_api.rs` (O Maestro):** Mantém o estado global do jogo e expõe funções para o JavaScript. É o dono do **Acumulador de Tempo**. Recebe o `delta_ms` do JS, decide quantos "Ticks" de física devem rodar e constrói o `RenderState` extrapolado para o JS desenhar.
-* **`network.rs` (O Controlador de Tempo):** Encapsula o GGRS e o protocolo WebRTC. Ele gerencia a recepção de inputs remotos e instrui o jogo a salvar estados, carregar estados ou avançar frames. Ele trata a rede, mas não entende as regras do jogo.
-* **`game_state.rs` (O Universo Lógico):** Define a struct `GameState`. Contém a função de mutação de estado `advance_frame(state, inputs)`. Esta struct deve ser facilmente serializável (`bincode`) para a criação de snapshots ultra-rápidos pelo GGRS.
-* **`physics.rs` (O Motor Matemático):** Funções *stateless* (sem estado) para detecção e resolução de colisões (Círculo-Círculo, Círculo-Segmento). Usa matemática determinística para garantir que todos os nós da rede calculem trajetórias idênticas.
+* **`wasm_api.rs`:** O Maestro. Mantém o loop de tempo. Recebe inputs do JS, roda os ticks da engine e retorna um `RenderState` genérico (lista de formas para desenhar).
+* **`entity.rs`:** Define a estrutura `Entity`. No Vector Flow, não existem mais "Players" ou "Balls" hardcoded. Existem Entidades com propriedades físicas (massa, restituição, colisão) e dados customizados (`user_data`) manipuláveis pelo script Lua.
+* **`physics.rs`:** Resolve a realidade física. Aplica forças, resolve penetrações e calcula reflexões. Quando uma colisão ocorre, ele **não** aplica regras de jogo (gol/dano), apenas notifica o sistema de eventos.
+* **`scripting.rs`:** A ponte para o Lua. Responsável por carregar o script do modo de jogo e expor uma API segura (API Sandbox) para que o Lua possa ler/escrever posições e criar entidades, sem quebrar o determinismo.
 
 ---
 
-## 4. O Fluxo de Execução e Gerenciamento de Tempo
+## 4. O Pipeline de Execução (The Hook System)
 
-A estabilidade da física do Rustball depende da desvinculação da taxa de atualização do monitor do usuário (FPS) da taxa de atualização da física (Ticks).
+Para suportar qualquer jogo (futebol, corrida, tiro), o loop lógico (`advance_frame`) foi alterado para um sistema baseado em **Hooks**.
 
-### O Loop Principal (Pipeline)
+### O Ciclo de um Tick (16.666ms):
 
-1. **Input Capture (JS):** O navegador detecta o teclado e gera um `bitmask` de input.
-2. **Atualização de Tempo (JS -> WASM):** O `game.js` chama `wasm.update(delta_ms)` no seu loop de renderização nativo (`requestAnimationFrame`).
-3. **Acumulador (Rust):** O `wasm_api.rs` adiciona o `delta_ms` a um acumulador. Enquanto houver tempo suficiente para um frame de 60Hz (16.666ms), ele consome esse tempo e dispara um Tick Lógico.
-4. **Sincronia de Rede (Rust):** Durante um Tick Lógico, o `network.rs` envia o input local e verifica o GGRS. Se necessário, o GGRS executa *Rollbacks* instantâneos (Re-simulando o `game_state.rs`).
-5. **Pedido de Renderização (JS -> WASM):** O `game.js` chama `wasm.get_render_state()`.
-6. **Simulação de Futuro (Rust):** O Rust clona o `GameState` oficial mais recente, injeta os últimos inputs conhecidos dos adversários e simula a física $N$ frames no futuro (Extrapolação). Transforma isso num `RenderState`.
-7. **Desenho e Limpeza (JS):** O JS lê o `RenderState`, desenha no Canvas e chama `state.free()` para liberar a memória no WASM.
+1. **Network Sync:** GGRS aplica inputs locais e remotos.
+2. **Lua Pre-Tick Hook:** O Rust chama `OnUpdate()` no Lua. O script pode aplicar forças (ex: gravidade, aceleração de carro) ou processar inputs (ex: "Se apertou Espaço, pule").
+3. **Physics Step:** O motor Rust move todas as entidades e resolve colisões físicas (empurra objetos para não se sobreporem).
+4. **Collision Events:** Para cada colisão detectada, o Rust chama `OnCollision(entityA, entityB)` no Lua.
+* *Exemplo Futebol:* `if B.tag == "goal" then Score() end`
+* *Exemplo Shooter:* `if B.tag == "bullet" then Damage(A) end`
+
+
+5. **Lua Post-Tick Hook:** O script verifica condições de vitória ou timers.
+6. **Snapshot:** O estado das Entidades Rust + O estado da memória Lua são serializados juntos para permitir o Rollback.
 
 ---
 
-## 5. A Ponte FFI (Rust <-> JS Boundary)
+## 5. A Ponte Visual (Rust <-> JS)
 
-A comunicação entre WebAssembly e JavaScript tem um custo. Passar objetos complexos ou arrays de objetos causa *overhead* de serialização.
+O Frontend agora é um **Renderizador de Formas Genéricas**. O Rust não envia mais "A posição da bola", mas sim "Uma lista de formas para desenhar".
 
-**Padrão de Flattening:**
-O `RenderState` entregue ao JS não é uma árvore de objetos (`[{x, y}, {x, y}]`). É uma estrutura "achatada" usando arrays primitivos puros:
+**Estrutura do RenderState (Flattened):**
 
 ```rust
 pub struct RenderState {
-    player_positions: Vec<f32>, // [p1_x, p1_y, p2_x, p2_y, ...]
-    player_teams: Vec<u8>,      // [0, 1, 0, ...]
-    ball_x: f32,
-    ball_y: f32,
-    tick: u32,
+    // Arrays paralelos para performance (Data-Oriented Design)
+    entity_ids: Vec<u32>,
+    positions: Vec<f32>,   // [x, y, x, y...]
+    rotations: Vec<f32>,   // Ângulo em radianos
+    shape_types: Vec<u8>,  // 0=Circle, 1=Rect, 2=Poly
+    sizes: Vec<f32>,       // [radius] ou [width, height]
+    colors: Vec<u32>,      // RGBA hex
+    visual_layers: Vec<u8> // 0=Background, 1=Playfield, 2=Foreground
 }
 
 ```
 
-Isso permite que o JS leia os dados diretamente da memória compartilhada usando TypedArrays (ex: `Float32Array`), atingindo performance máxima necessária para rodar a 144Hz+.
+Isso permite que o `game.js` desenhe carros, personagens, caixas ou bolas usando o mesmo loop de renderização, apenas mudando as primitivas do Canvas.
 
 ---
 
-## 6. Diretrizes de Manutenção da Arquitetura
+## 6. Diretrizes de Manutenção
 
-Qualquer modificação no código deve passar por estas regras de validação arquitetural:
-
-1. **JS é Estritamente Visual:** O `game.js` não pode conter variáveis de estado lógico (como placar calculado localmente ou timers). Todo dado exibido deve vir exclusivamente do `RenderState`.
-2. **Isolamento de Estado no Rust:** O `physics.rs` não deve acessar variáveis globais ou temporizadores do sistema. Funções de colisão devem receber parâmetros de entrada e retornar resultados de saída puramente.
-3. **Gestão de Memória:** Como as structs do WASM precisam ser liberadas explicitamente pelo chamador, qualquer nova struct exportada para o JS (com `#[wasm_bindgen]`) deve ter seu ciclo de vida rastreado para evitar vazamentos de memória (Memory Leaks).
-4. **Respeito ao Fixed Timestep:** Nenhuma lógica de física deve ser vinculada ao `delta_ms` passado pelo JS. A física assume sempre que cada passo ocorre em exatamente `1/60` segundos (constante `DT`).
+1. **Determinismo no Script:** A VM Lua deve ser configurada para ser estritamente determinística. O acesso a funções como `os.time()` ou `math.random()` (sem seed) deve ser bloqueado ou substituído por versões determinísticas da Engine.
+2. **Segurança (Sandboxing):** O script Lua nunca deve ter acesso a I/O (ler arquivos, acessar rede) diretamente. Toda interação externa deve passar pela API da Engine.
+3. **Data-Driven:** Se uma regra pode ser variável (gravidade, atrito, tamanho do mapa), ela **deve** ser definida no JSON ou no Lua, nunca hardcoded no Rust.

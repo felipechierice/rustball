@@ -6,11 +6,6 @@
   "goal_width": 30.0,
   "goal_height": 140.0,
   
-  "physics_solver": {
-    "collision_iterations": 3,
-    "max_substeps": 8
-  },
-  
   "entities": {
     "player1": {
       "id": 0,

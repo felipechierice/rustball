@@ -694,8 +694,20 @@ pub struct RenderState {
     /// Posições (flat array: [x0, y0, x1, y1, ...])
     positions: Vec<f32>,
     
-    /// Raios
+    /// Raios (para círculos, bounding_radius para boxes)
     radii: Vec<f32>,
+    
+    /// Larguras das entidades (diameter para círculos, width para boxes)
+    widths: Vec<f32>,
+    
+    /// Alturas das entidades (diameter para círculos, height para boxes)
+    heights: Vec<f32>,
+    
+    /// Rotações em radianos
+    rotations: Vec<f32>,
+    
+    /// Tipo de forma: 0 = Circle, 1 = Box
+    shape_types: Vec<u8>,
     
     /// Cores (formato u32 ARGB: 0xAARRGGBB)
     colors: Vec<u32>,
@@ -710,10 +722,16 @@ pub struct RenderState {
 impl RenderState {
     /// Cria um RenderState a partir do GameState
     pub fn from_game_state(state: &GameState) -> Self {
+        use crate::entity::Shape;
+        
         let count = state.entities.len();
         let mut ids = Vec::with_capacity(count);
         let mut positions = Vec::with_capacity(count * 2);
         let mut radii = Vec::with_capacity(count);
+        let mut widths = Vec::with_capacity(count);
+        let mut heights = Vec::with_capacity(count);
+        let mut rotations = Vec::with_capacity(count);
+        let mut shape_types = Vec::with_capacity(count);
         let mut colors = Vec::with_capacity(count);
         let mut controller_ids = Vec::with_capacity(count);
         
@@ -721,7 +739,24 @@ impl RenderState {
             ids.push(entity.id);
             positions.push(entity.pos.x);
             positions.push(entity.pos.y);
-            radii.push(entity.radius);
+            rotations.push(entity.rotation);
+            
+            // Extrai dimensões baseado na Shape
+            match &entity.shape {
+                Shape::Circle { radius } => {
+                    radii.push(*radius);
+                    widths.push(radius * 2.0);
+                    heights.push(radius * 2.0);
+                    shape_types.push(0); // Circle
+                }
+                Shape::Box { width, height } => {
+                    radii.push(entity.bounding_radius());
+                    widths.push(*width);
+                    heights.push(*height);
+                    shape_types.push(1); // Box
+                }
+            }
+            
             colors.push(entity.color);
             controller_ids.push(entity.controller_id.map(|c| c as i32).unwrap_or(-1));
         }
@@ -730,6 +765,10 @@ impl RenderState {
             ids,
             positions,
             radii,
+            widths,
+            heights,
+            rotations,
+            shape_types,
             colors,
             controller_ids,
             tick: state.tick,
@@ -763,10 +802,34 @@ impl RenderState {
         self.positions.get(i * 2 + 1).copied().unwrap_or(0.0)
     }
 
-    /// Raio da entidade i
+    /// Raio da entidade i (para círculos, ou bounding_radius para boxes)
     #[wasm_bindgen]
     pub fn entity_radius(&self, i: usize) -> f32 {
         self.radii.get(i).copied().unwrap_or(15.0)
+    }
+    
+    /// Largura da entidade i (diameter para círculos)
+    #[wasm_bindgen]
+    pub fn entity_width(&self, i: usize) -> f32 {
+        self.widths.get(i).copied().unwrap_or(30.0)
+    }
+    
+    /// Altura da entidade i (diameter para círculos)
+    #[wasm_bindgen]
+    pub fn entity_height(&self, i: usize) -> f32 {
+        self.heights.get(i).copied().unwrap_or(30.0)
+    }
+    
+    /// Rotação da entidade i em radianos
+    #[wasm_bindgen]
+    pub fn entity_rotation(&self, i: usize) -> f32 {
+        self.rotations.get(i).copied().unwrap_or(0.0)
+    }
+    
+    /// Tipo de forma da entidade i (0 = Circle, 1 = Box)
+    #[wasm_bindgen]
+    pub fn entity_shape_type(&self, i: usize) -> u8 {
+        self.shape_types.get(i).copied().unwrap_or(0)
     }
 
     /// Cor da entidade i (formato u32 ARGB)
@@ -806,11 +869,41 @@ impl RenderState {
     pub fn radii(&self) -> Vec<f32> {
         self.radii.clone()
     }
+    
+    /// Array de larguras
+    #[wasm_bindgen(getter)]
+    pub fn widths(&self) -> Vec<f32> {
+        self.widths.clone()
+    }
+    
+    /// Array de alturas
+    #[wasm_bindgen(getter)]
+    pub fn heights(&self) -> Vec<f32> {
+        self.heights.clone()
+    }
+    
+    /// Array de rotações em radianos
+    #[wasm_bindgen(getter)]
+    pub fn rotations(&self) -> Vec<f32> {
+        self.rotations.clone()
+    }
+    
+    /// Array de tipos de forma (0 = Circle, 1 = Box)
+    #[wasm_bindgen(getter)]
+    pub fn shape_types(&self) -> Vec<u8> {
+        self.shape_types.clone()
+    }
 
     /// Array de cores
     #[wasm_bindgen(getter)]
     pub fn colors(&self) -> Vec<u32> {
         self.colors.clone()
+    }
+    
+    /// Array de controller IDs
+    #[wasm_bindgen(getter)]
+    pub fn controller_ids(&self) -> Vec<i32> {
+        self.controller_ids.clone()
     }
 }
 
