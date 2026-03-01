@@ -286,6 +286,7 @@ pub fn simulate_future(
 }
 
 /// Versão do simulate_future com script Rhai customizado
+/// Agora usa AST pré-compilado para performance aceitável na extrapolação.
 pub fn simulate_future_with_script(
     state: &GameState,
     inputs: &FrameInput,

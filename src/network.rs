@@ -22,6 +22,14 @@ fn log(s: &str) {
     web_sys::console::log_1(&s.into());
 }
 
+// Obtém timestamp em ms desde o início da página (performance.now())
+fn now_ms() -> f64 {
+    web_sys::window()
+        .and_then(|w| w.performance())
+        .map(|p| p.now())
+        .unwrap_or(0.0)
+}
+
 /// Configuração do GGRS para networking - usa PeerId do Matchbox
 #[derive(Debug)]
 pub struct MatchboxGgrsConfig;
@@ -52,6 +60,19 @@ pub enum ConnectionState {
     /// Conectado e jogando
     Connected,
     /// Erro de conexão
+    Error,
+}
+
+/// Resultado do avanço de frame para sincronização de timing
+#[derive(Debug, Clone, Copy)]
+pub enum AdvanceResult {
+    /// Frame avançou normalmente
+    Advanced,
+    /// Esperando peer (estamos muito à frente) - desacelerar
+    WaitingForPeer,
+    /// Houve rollback (estávamos atrás) - considerar acelerar
+    Rollback(u8),
+    /// Erro
     Error,
 }
 
@@ -142,8 +163,12 @@ pub struct NetworkManager {
     /// Número de jogadores esperados (deprecado, usar game_state.entities)
     _num_players: usize,
     
-    /// Se somos o "host" (player 0)
+    /// Se somos o "host" (player 0) - definido baseado em quem criou a sala
     is_host: bool,
+    
+    /// Se criamos a sala (vs entrar em sala existente)
+    /// Isso garante que o criador seja sempre o host, independente de IDs do WebRTC
+    is_room_creator: bool,
     
     /// PeerId do peer remoto (para enviar mensagens)
     remote_peer_id: Option<PeerId>,
@@ -172,6 +197,19 @@ pub struct NetworkManager {
     
     /// Configuração de spawn para peers (late join)
     peer_spawn_config: PeerSpawnConfig,
+    
+    /// Flag para indicar se já processamos o primeiro frame online
+    first_frame_processed: bool,
+    
+    /// Último tick recebido do host (para peers se sincronizarem)
+    /// O host usa isso para enviar seu tick, peers usam para comparar
+    host_tick_reference: u32,
+    
+    /// Contador para envio periódico de sync (host envia a cada N ticks)
+    sync_send_counter: u32,
+    
+    /// Diferença de ticks detectada (positivo = peer atrasado, negativo = peer adiantado)
+    tick_drift: i32,
 }
 
 impl Default for NetworkManager {
@@ -197,6 +235,7 @@ impl NetworkManager {
             error_message: None,
             _num_players: 2, // Deprecado
             is_host: false,
+            is_room_creator: false,
             remote_peer_id: None,
             pending_game_state: None,
             game_state_sent: false,
@@ -207,6 +246,10 @@ impl NetworkManager {
             ggrs_input_delay: 0, // Sem delay adicional por padrão
             game_script: None,
             peer_spawn_config: PeerSpawnConfig::default(),
+            first_frame_processed: false,
+            host_tick_reference: 0,
+            sync_send_counter: 0,
+            tick_drift: 0,
         }
     }
     
@@ -236,12 +279,32 @@ impl NetworkManager {
         self.local_username = username;
     }
 
-    /// Conecta ao servidor de sinalização
+    /// Cria uma nova sala (somos o host)
+    /// 
+    /// # Arguments
+    /// * `signaling_url` - URL do servidor de sinalização
+    /// * `room_id` - ID da sala para matchmaking
+    pub async fn create_room(&mut self, signaling_url: &str, room_id: &str) -> Result<(), String> {
+        self.is_room_creator = true;
+        self.connect_internal(signaling_url, room_id).await
+    }
+    
+    /// Entra em uma sala existente (somos o peer)
+    /// 
+    /// # Arguments
+    /// * `signaling_url` - URL do servidor de sinalização
+    /// * `room_id` - ID da sala para matchmaking
+    pub async fn join_room(&mut self, signaling_url: &str, room_id: &str) -> Result<(), String> {
+        self.is_room_creator = false;
+        self.connect_internal(signaling_url, room_id).await
+    }
+
+    /// Conecta ao servidor de sinalização (método interno)
     /// 
     /// # Arguments
     /// * `signaling_url` - URL do servidor de sinalização (ex: "wss://matchbox.example.com/rustball")
     /// * `room_id` - ID da sala para matchmaking
-    pub async fn connect(&mut self, signaling_url: &str, room_id: &str) -> Result<(), String> {
+    async fn connect_internal(&mut self, signaling_url: &str, room_id: &str) -> Result<(), String> {
         self.state = ConnectionState::Connecting;
         
         // Constrói URL com room ID
@@ -260,6 +323,13 @@ impl NetworkManager {
         
         Ok(())
     }
+    
+    /// Conecta ao servidor de sinalização (método legado - assume criação de sala)
+    /// @deprecated Use create_room ou join_room
+    pub async fn connect(&mut self, signaling_url: &str, room_id: &str) -> Result<(), String> {
+        // Por compatibilidade, assume que quem chama connect é o criador
+        self.create_room(signaling_url, room_id).await
+    }
 
     /// Atualiza o estado da rede (deve ser chamado a cada frame)
     pub fn update(&mut self) -> ConnectionState {
@@ -273,27 +343,22 @@ impl NetworkManager {
                 if self.state == ConnectionState::Synchronizing {
                     if matches!(session.current_state(), SessionState::Running) {
                         self.state = ConnectionState::Connected;
-                        log("GGRS session running - Connected!");
+                        // LOG ESTRATÉGICO: Momento exato da transição para Connected
+                        log(&format!("[TIMING] CONNECTED! t={:.2}ms tick={} is_host={}", 
+                            now_ms(), self.game_state.tick, self.is_host));
                     }
                 }
                 
                 // Verifica se a sessão GGRS detectou desconexão
-                // O GGRS marca a sessão como não-Running quando perde conexão
                 if self.state == ConnectionState::Connected {
                     match session.current_state() {
-                        SessionState::Running => {
-                            // Tudo OK
-                        }
+                        SessionState::Running => {}
                         SessionState::Synchronizing => {
-                            // Ainda sincronizando, pode acontecer após reconexão
-                            log("GGRS re-synchronizing...");
                             self.state = ConnectionState::Synchronizing;
                         }
                     }
                 }
             } else {
-                // Sessão foi perdida
-                log("GGRS session lost!");
                 self.state = ConnectionState::Disconnected;
             }
             return self.state;
@@ -317,18 +382,22 @@ impl NetworkManager {
                 if !connected_peers.is_empty() {
                     self.state = ConnectionState::EstablishingP2P;
                     
-                    // Determina quem é o host (peer com ID menor)
-                    let local_id = socket.id().expect("Should have local ID");
-                    let remote_id = connected_peers[0];
-                    self.is_host = local_id < remote_id;
-                    self.remote_peer_id = Some(remote_id);
+                    // Host é quem CRIOU a sala, não baseado em IDs do WebRTC
+                    // Isso garante que o criador sempre seja player 0 (vermelho)
+                    self.is_host = self.is_room_creator;
+                    self.remote_peer_id = Some(connected_peers[0]);
                     
-                    log(&format!("Peer conectado! is_host={}", self.is_host));
+                    // LOG ESTRATÉGICO: Momento do P2P estabelecido
+                    log(&format!("[TIMING] P2P_ESTABLISHED t={:.2}ms is_host={} is_room_creator={}", 
+                        now_ms(), self.is_host, self.is_room_creator));
                     
                     // Passa para a fase de sincronização de estado
                     if self.is_host {
                         // HOST: Adiciona o jogador 2 (peer) antes de enviar o estado
                         self.spawn_player_for_peer();
+                        
+                        // CRÍTICO: Reseta o tick para 0 para sincronização perfeita
+                        self.game_state.tick = 0;
                         
                         self.state = ConnectionState::SendingGameState;
                         self.game_state_sent = false;
@@ -353,26 +422,18 @@ impl NetworkManager {
                         
                         // Envia via canal confiável do Matchbox
                         socket.send(message.into_boxed_slice(), remote_id);
-                        log(&format!("Host enviou estado (tick={}, {} entities)", 
-                            self.game_state.tick, self.game_state.entities.len()));
+                        
+                        // LOG ESTRATÉGICO: Host enviou estado e vai iniciar GGRS
+                        log(&format!("[TIMING] HOST_SENT_STATE t={:.2}ms tick={}", now_ms(), self.game_state.tick));
                         
                         self.game_state_sent = true;
-                    }
-                }
-                
-                // Aguarda confirmação do peer (ou timeout)
-                // Por simplicidade, vamos direto para iniciar sessão após enviar
-                // O peer vai receber e aplicar antes de iniciar sua sessão
-                for (peer_id, message) in socket.receive() {
-                    if message.len() >= 1 && message[0] == 0x02 {
-                        // MSG_TYPE: ACK do peer
-                        log("Host recebeu ACK do peer, iniciando GGRS...");
                         
-                        // Inicia sessão GGRS
-                        if let Err(e) = self.start_session(vec![peer_id]) {
+                        // Host inicia GGRS imediatamente após enviar o estado
+                        if let Err(_e) = self.start_session(vec![remote_id]) {
                             self.state = ConnectionState::Error;
-                            self.error_message = Some(format!("Failed to start session: {:?}", e));
                         } else {
+                            // LOG ESTRATÉGICO: Host iniciou sessão GGRS
+                            log(&format!("[TIMING] HOST_GGRS_STARTED t={:.2}ms", now_ms()));
                             self.state = ConnectionState::Synchronizing;
                         }
                         return self.state;
@@ -391,18 +452,15 @@ impl NetworkManager {
                             let state_bytes = &message[9..9 + state_len];
                             self.game_state = GameState::deserialize(state_bytes);
                             
-                            log(&format!("Peer recebeu estado do jogo (tick={}, {} entities)", 
-                                tick, self.game_state.entities.len()));
+                            // LOG ESTRATÉGICO: Peer recebeu estado
+                            log(&format!("[TIMING] PEER_RECEIVED_STATE t={:.2}ms tick={}", now_ms(), tick));
                             
-                            // Envia ACK para o host
-                            let ack = vec![0x02u8]; // MSG_TYPE: ACK
-                            socket.send(ack.into_boxed_slice(), peer_id);
-                            
-                            // Inicia sessão GGRS
-                            if let Err(e) = self.start_session(vec![peer_id]) {
+                            // Peer inicia GGRS imediatamente após receber o estado
+                            if let Err(_e) = self.start_session(vec![peer_id]) {
                                 self.state = ConnectionState::Error;
-                                self.error_message = Some(format!("Failed to start session: {:?}", e));
                             } else {
+                                // LOG ESTRATÉGICO: Peer iniciou sessão GGRS
+                                log(&format!("[TIMING] PEER_GGRS_STARTED t={:.2}ms", now_ms()));
                                 self.state = ConnectionState::Synchronizing;
                             }
                             return self.state;
@@ -413,7 +471,6 @@ impl NetworkManager {
             ConnectionState::Connected => {
                 // Verifica desconexões
                 if connected_peers.is_empty() {
-                    log("All peers disconnected!");
                     self.state = ConnectionState::Disconnected;
                     self.session = None;
                 }
@@ -443,11 +500,6 @@ impl NetworkManager {
         let local_handle = if self.is_host { 0 } else { 1 };
         let remote_handle = if self.is_host { 1 } else { 0 };
 
-        // Parâmetros otimizados:
-        // - max_prediction_window: 12 frames (~200ms) permite latências maiores sem travar
-        // - input_delay: configurável pelo usuário (0 = mais responsivo, mais rollbacks)
-        log(&format!("Iniciando sessão GGRS com input_delay={}", self.ggrs_input_delay));
-        
         // Conta entidades controláveis para determinar número de jogadores
         let num_players = 2; // Fixo em 2 para P2P (host + peer)
         
@@ -484,7 +536,8 @@ impl NetworkManager {
     }
 
     /// Avança o jogo com o input local
-    pub fn advance_game(&mut self, local_input: u8) -> Result<(), String> {
+    /// Retorna informação sobre o estado da sincronização para ajuste de timing
+    pub fn advance_game(&mut self, local_input: u8) -> Result<AdvanceResult, String> {
         if self.state != ConnectionState::Connected {
             return Err("Not connected".to_string());
         }
@@ -500,6 +553,7 @@ impl NetworkManager {
         // Rastreia se houve rollback neste frame
         let mut had_rollback = false;
         let mut rollback_frames = 0u8;
+        let mut frames_advanced = 0u32;
 
         // Processa frame
         match session.advance_frame() {
@@ -522,6 +576,13 @@ impl NetworkManager {
                             }
                         }
                         GgrsRequest::AdvanceFrame { inputs } => {
+                            // LOG ESTRATÉGICO: Primeiro frame processado pelo GGRS
+                            if !self.first_frame_processed {
+                                self.first_frame_processed = true;
+                                log(&format!("[TIMING] FIRST_FRAME t={:.2}ms tick={} is_host={}", 
+                                    now_ms(), self.game_state.tick, self.is_host));
+                            }
+                            
                             let mut frame_input = FrameInput::new();
                             for (player_idx, (input, status)) in inputs.iter().enumerate() {
                                 match status {
@@ -540,8 +601,13 @@ impl NetworkManager {
                                 &frame_input,
                                 self.game_script.as_deref(),
                             );
+                            frames_advanced += 1;
                         }
                     }
+                }
+                
+                // Atualiza estatísticas de rollback
+                if had_rollback {
                 }
                 
                 // Atualiza estatísticas de rollback
@@ -551,35 +617,26 @@ impl NetworkManager {
                     if rollback_frames > self.net_stats.max_rollback_frames {
                         self.net_stats.max_rollback_frames = rollback_frames;
                     }
+                    return Ok(AdvanceResult::Rollback(rollback_frames));
                 }
+                
+                return Ok(AdvanceResult::Advanced);
             }
             Err(GgrsError::PredictionThreshold) => {
-                // Aguardando inputs remotos - não é erro fatal
-                // Isso acontece quando estamos muito à frente do peer remoto
+                return Ok(AdvanceResult::WaitingForPeer);
             }
             Err(GgrsError::NotSynchronized) => {
-                // Conexão perdida ou dessincronizada
-                log("GGRS: Not synchronized - connection may be lost");
                 self.state = ConnectionState::Disconnected;
                 return Err("Connection lost - not synchronized".to_string());
             }
             Err(GgrsError::SpectatorTooFarBehind) => {
-                // Spectador ficou muito para trás
-                log("GGRS: Spectator too far behind");
                 self.state = ConnectionState::Disconnected;
                 return Err("Connection lost - too far behind".to_string());
             }
             Err(e) => {
-                log(&format!("GGRS error: {:?}", e));
                 return Err(format!("GGRS error: {:?}", e));
             }
         }
-
-        // Processa eventos
-        for _event in session.events() {
-        }
-
-        Ok(())
     }
 
     /// Retorna o estado atual do jogo
@@ -638,10 +695,6 @@ impl NetworkManager {
             peer_entity.set_color(config.color);
             
             self.game_state.entities.push(peer_entity);
-            log(&format!("Host spawnou entidade para peer (id={}, controller={}, total={})", 
-                config.entity_id, config.controller_id, self.game_state.entities.len()));
-        } else {
-            log(&format!("Entidade com controller_id={} já existe", config.controller_id));
         }
     }
 
@@ -690,7 +743,9 @@ impl NetworkManager {
         if let Some(session) = &self.session {
             let remote_handle = if self.is_host { 1 } else { 0 };
             if let Ok(ggrs_stats) = session.network_stats(remote_handle) {
-                stats.predicted_frames = ggrs_stats.send_queue_len as u8;
+                // local_frames_behind é quantos frames estamos atrás do peer
+                // Isso indica o "lag" percebido
+                stats.predicted_frames = ggrs_stats.local_frames_behind as u8;
             }
         }
         

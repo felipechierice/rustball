@@ -4,7 +4,7 @@
 //! e gerenciar as conexões de rede.
 
 use crate::game_state::{advance_frame_with_script, simulate_future_with_script, FrameInput, GameState};
-use crate::network::{ConnectionState, NetworkManager};
+use crate::network::{AdvanceResult, ConnectionState, NetworkManager};
 use crate::physics::{FieldWalls, GameInput};
 use crate::stadium::{BakedStadium, RenderShape, Stadium};
 
@@ -46,6 +46,9 @@ pub struct RustballGame {
     /// Modo offline (single player ou debug)
     offline_mode: bool,
     
+    /// Estado anterior da conexão (para detectar transições)
+    previous_connection_state: ConnectionState,
+    
     /// Input delay: frames de atraso artificial no input local (handicap)
     input_delay_frames: u8,
     
@@ -54,6 +57,15 @@ pub struct RustballGame {
     
     /// Índice do próximo input no buffer circular
     input_buffer_index: usize,
+    
+    /// Contador de frames onde estamos esperando o peer (PredictionThreshold)
+    waiting_for_peer_count: u32,
+    
+    /// Contador de frames com rollback recente
+    recent_rollback_count: u32,
+    
+    /// Ajuste de timing acumulado (positivo = desacelerar, negativo = acelerar)
+    timing_adjustment_ms: f32,
 }
 
 #[wasm_bindgen]
@@ -79,9 +91,13 @@ impl RustballGame {
             extrapolation_ms: 50.0,
             accumulated_time: 0.0,
             offline_mode: true,
+            previous_connection_state: ConnectionState::Disconnected,
             input_delay_frames: 0,
             input_buffer: vec![0; 20],
             input_buffer_index: 0,
+            waiting_for_peer_count: 0,
+            recent_rollback_count: 0,
+            timing_adjustment_ms: 0.0,
         }
     }
     
@@ -263,18 +279,36 @@ impl RustballGame {
         self.offline_mode = offline;
     }
 
-    /// Conecta ao servidor de sinalização
+    /// Cria uma nova sala (somos o host/player 0)
     #[wasm_bindgen]
-    pub async fn connect(&mut self, signaling_url: &str, room_id: &str) -> Result<(), JsValue> {
+    pub async fn create_room(&mut self, signaling_url: &str, room_id: &str) -> Result<(), JsValue> {
         // IMPORTANTE: Sincroniza o estado do jogo offline com o NetworkManager
         // antes de conectar, para garantir que as entidades existam
         self.network.sync_game_state(&self.game_state);
         
         self.offline_mode = false;
         self.network
-            .connect(signaling_url, room_id)
+            .create_room(signaling_url, room_id)
             .await
             .map_err(|e| JsValue::from_str(&e))
+    }
+    
+    /// Entra em uma sala existente (somos o peer/player 1)
+    #[wasm_bindgen]
+    pub async fn join_room(&mut self, signaling_url: &str, room_id: &str) -> Result<(), JsValue> {
+        self.offline_mode = false;
+        self.network
+            .join_room(signaling_url, room_id)
+            .await
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Conecta ao servidor de sinalização (legado - usa create_room)
+    /// @deprecated Use create_room ou join_room
+    #[wasm_bindgen]
+    pub async fn connect(&mut self, signaling_url: &str, room_id: &str) -> Result<(), JsValue> {
+        // Por compatibilidade, assume que quem chama connect é o criador
+        self.create_room(signaling_url, room_id).await
     }
 
     /// Desconecta da sessão
@@ -385,42 +419,16 @@ impl RustballGame {
 
     /// Tick online: avança um frame via GGRS (rollback netcode)
     fn tick_online(&mut self) {
-        // Nota: network.update() é chamado em poll_network(), não aqui
         let state = self.network.connection_state();
         
         if state == ConnectionState::Connected {
             // MODO CONECTADO: usa GGRS para sincronização
-            // Adiciona input atual no buffer circular
-            self.input_buffer[self.input_buffer_index] = self.local_input;
-            
-            // Calcula índice do input atrasado (handicap)
-            let delay = self.input_delay_frames as usize;
-            let buffer_size = self.input_buffer.len();
-            let delayed_index = if delay >= buffer_size {
-                self.input_buffer_index
-            } else {
-                (self.input_buffer_index + buffer_size - delay) % buffer_size
-            };
-            
-            // Usa o input atrasado para enviar à rede
-            let delayed_input = self.input_buffer[delayed_index];
-            
-            // Avança o índice do buffer circular
-            self.input_buffer_index = (self.input_buffer_index + 1) % buffer_size;
-            
-            // Avança o jogo com GGRS usando input atrasado (handicap real)
-            if let Err(_e) = self.network.advance_game(delayed_input) {
-            }
+            let _ = self.network.advance_game(self.local_input);
         } else if state == ConnectionState::WaitingForPeer {
             // HOST SOZINHO: roda o jogo localmente enquanto aguarda peer
-            // O estado local (game_state) é o que será enviado ao peer quando conectar
             self.tick_host_solo();
         }
-        // Nos outros estados NÃO rodamos o jogo:
-        // - SendingGameState: host está enviando estado (P2 já foi adicionado, não sobrescrever!)
-        // - ReceivingGameState: peer está esperando receber estado do host
-        // - Synchronizing: GGRS está sincronizando, não devemos modificar o estado
-        // - EstablishingP2P: conexão P2P sendo estabelecida
+        // Outros estados: não avança (EstablishingP2P, Synchronizing, etc.)
     }
     
     /// Host roda o jogo sozinho enquanto espera peer
@@ -465,25 +473,42 @@ impl RustballGame {
     /// independentemente do timestep de física. O WebRTC precisa processar
     /// mensagens de sinalização (ofertas ICE, candidatos, etc.) continuamente
     /// para estabelecer e manter conexões P2P.
+    /// 
+    /// Retorna `true` se precisa resetar o accumulator do JS (transição crítica de estado)
     #[wasm_bindgen]
-    pub fn poll_network(&mut self) {
+    pub fn poll_network(&mut self) -> bool {
         if !self.offline_mode {
             let state = self.network.update();
+            let prev_state = self.previous_connection_state;
             
-            // Log adicional para debugging de conexão
-            match state {
-                ConnectionState::WaitingForPeer => {
-                }
-                ConnectionState::EstablishingP2P => {
-                }
-                ConnectionState::Synchronizing => {
-                }
-                ConnectionState::Connected => {
-                    // Já conectado, não precisa logar a cada frame
-                }
-                _ => {}
+            // Detecta transições que requerem reset do accumulator para sincronização
+            let should_reset = 
+                // Host: quando peer começa a conectar, pausa o jogo
+                (prev_state == ConnectionState::WaitingForPeer && 
+                 state == ConnectionState::EstablishingP2P) ||
+                // Ambos: quando GGRS fica pronto para rodar
+                (state == ConnectionState::Connected && 
+                 prev_state != ConnectionState::Connected);
+            
+            if should_reset {
+                let old_acc = self.accumulated_time;
+                self.accumulated_time = 0.0;
+                self.waiting_for_peer_count = 0;
+                self.recent_rollback_count = 0;
+                self.timing_adjustment_ms = 0.0;
+                
+                // LOG ESTRATÉGICO: Reset do accumulator com valor anterior
+                web_sys::console::log_1(&format!(
+                    "[TIMING] ACCUMULATOR_RESET old={:.2}ms {:?}->{:?}", 
+                    old_acc, prev_state, state
+                ).into());
+                self.previous_connection_state = state;
+                return true;
             }
+            
+            self.previous_connection_state = state;
         }
+        false
     }
 
     /// Retorna o estado atual para renderização (com extrapolação futura)
@@ -500,16 +525,7 @@ impl RustballGame {
         // Calcula estado extrapolado para renderização suave
         let base_frames_ahead = (self.extrapolation_ms / 16.666).ceil() as u32;
         
-        // No modo online, compensamos automaticamente o handicap (input_delay)
-        // para que a extrapolação visual seja equivalente ao modo offline.
-        // O handicap atrasa o envio do input, então precisamos extrapolar mais
-        // para compensar visualmente.
-        let frames_ahead = if self.offline_mode {
-            base_frames_ahead
-        } else {
-            // Adiciona o input_delay (handicap) à extrapolação
-            base_frames_ahead + self.network.ggrs_input_delay() as u32
-        };
+        let frames_ahead = base_frames_ahead;
         
         let display_state = if frames_ahead > 0 {
             if self.offline_mode {
@@ -528,12 +544,8 @@ impl RustballGame {
                 let mut future_input = self.network.last_inputs();
                 
                 // Sobrescreve apenas o input do jogador local (que é tempo-real)
-                if let Some(local_handle) = self.network.local_player_handle() {
-                    future_input.set_input(local_handle, GameInput::new(self.local_input));
-                } else {
-                    // Fallback caso não tenha handle ainda (ex: Player 0)
-                    future_input.set_input(0, GameInput::new(self.local_input));
-                }
+                let local_handle = self.network.local_player_handle().unwrap_or(0);
+                future_input.set_input(local_handle, GameInput::new(self.local_input));
                 
                 simulate_future_with_script(
                     state,
@@ -676,6 +688,9 @@ pub struct RenderState {
     /// Cores (formato u32 ARGB: 0xAARRGGBB)
     colors: Vec<u32>,
     
+    /// Controller IDs (-1 se não controlável)
+    controller_ids: Vec<i32>,
+    
     /// Tick atual
     tick: u32,
 }
@@ -688,6 +703,7 @@ impl RenderState {
         let mut positions = Vec::with_capacity(count * 2);
         let mut radii = Vec::with_capacity(count);
         let mut colors = Vec::with_capacity(count);
+        let mut controller_ids = Vec::with_capacity(count);
         
         for entity in &state.entities {
             ids.push(entity.id);
@@ -695,6 +711,7 @@ impl RenderState {
             positions.push(entity.pos.y);
             radii.push(entity.radius);
             colors.push(entity.color);
+            controller_ids.push(entity.controller_id.map(|c| c as i32).unwrap_or(-1));
         }
         
         Self {
@@ -702,6 +719,7 @@ impl RenderState {
             positions,
             radii,
             colors,
+            controller_ids,
             tick: state.tick,
         }
     }
@@ -743,6 +761,12 @@ impl RenderState {
     #[wasm_bindgen]
     pub fn entity_color(&self, i: usize) -> u32 {
         self.colors.get(i).copied().unwrap_or(0xFFFFFFFF)
+    }
+    
+    /// Controller ID da entidade i (-1 se não controlável)
+    #[wasm_bindgen]
+    pub fn entity_controller_id(&self, i: usize) -> i32 {
+        self.controller_ids.get(i).copied().unwrap_or(-1)
     }
 
     /// Tick atual

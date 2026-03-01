@@ -404,7 +404,7 @@ async function autoCreateRoom() {
     try {
         updateConnectionStatus(`🟡 Conectando (${server.includes('localhost') ? 'local' : 'online'})...`, 'connecting');
         
-        await game.connect(server, roomId);
+        await game.create_room(server, roomId);
         
         // Salva informações para reconexão
         lastSuccessfulServer = server;
@@ -466,27 +466,13 @@ function hideModal() {
 
 /**
  * Inicia o polling de rede independente do requestAnimationFrame
- * Isso garante que a conexão WebRTC seja mantida mesmo quando a aba está em segundo plano
+ * NOTA: Desabilitado porque poll_network() já é chamado no game loop.
+ * Ter dois pollings causava race conditions na detecção de conexão.
+ * O game loop (60Hz) é suficiente para manter a conexão WebRTC.
  */
 function startNetworkPolling() {
-    // Para qualquer polling existente
-    stopNetworkPolling();
-    
-    // Inicia novo polling a cada 50ms (20Hz)
-    // Isso é suficiente para manter a conexão WebRTC viva
-    networkPollingInterval = setInterval(() => {
-        if (game && game.poll_network) {
-            game.poll_network();
-            
-            // Verifica estado da conexão para detectar desconexões
-            if (game.connection_state) {
-                const state = game.connection_state();
-                checkConnectionState(state);
-            }
-        }
-    }, NETWORK_POLL_INTERVAL);
-    
-    console.log('[Rustball] Network polling started (20Hz)');
+    // Polling desabilitado - poll_network() é chamado no game loop
+    console.log('[Rustball] Network polling via game loop (60Hz)');
 }
 
 /**
@@ -549,8 +535,8 @@ async function attemptReconnect() {
             await loadGameScript('soccer.rhai');
             initGameEntities();
             
-            // Tenta reconectar
-            await game.connect(lastSuccessfulServer, lastSuccessfulRoomId);
+            // Tenta reconectar (como criador da sala)
+            await game.create_room(lastSuccessfulServer, lastSuccessfulRoomId);
             
             // Sucesso - reinicia polling
             startNetworkPolling();
@@ -727,7 +713,7 @@ function setupUI() {
             // Apenas carregamos o script para que esteja disponível após conexão.
             await loadGameScript('soccer.rhai');
             
-            await game.connect(server, roomId);
+            await game.join_room(server, roomId);
             
             // Salva informações para reconexão
             lastSuccessfulServer = server;
@@ -780,12 +766,14 @@ function setupUI() {
         }
     });
 
-    // Polling para atualizar status de conexão
+    // Polling para atualizar status de conexão e sincronizar timing
+    // Polling para atualizar status de conexão (só visual, sem reset de timing)
+    // O reset de timing agora é feito de forma síncrona no game loop via poll_network()
     setInterval(() => {
         if (game && game.connection_state && currentRoomId) {
             const state = game.connection_state();
             
-            if (state.includes('Connected')) {
+            if (state.includes('Connected') && !state.includes('WaitingForPeer')) {
                 updateConnectionStatus('🟢 Conectado! Jogando...', 'connected');
             } else if (state.includes('Synchronizing')) {
                 updateConnectionStatus('🟡 Sincronizando com peer...', 'connecting');
@@ -1264,7 +1252,8 @@ function captureSnapshot(game) {
             x: state.entity_x(i),
             y: state.entity_y(i),
             radius: state.entity_radius(i),
-            color: state.entity_color(i)
+            color: state.entity_color(i),
+            controllerId: state.entity_controller_id(i)
         });
     }
     
@@ -1316,7 +1305,13 @@ function gameLoop(timestamp) {
         // as mensagens de sinalização ICE sejam processadas continuamente
         // para estabelecer conexões P2P.
         if (game.poll_network) {
-            game.poll_network();
+            const justConnected = game.poll_network();
+            // Se acabou de conectar, reseta o accumulator do JS para sincronizar
+            // com o Rust (que também resetou seu accumulator interno)
+            if (justConnected) {
+                accumulator = 0;
+                console.log(`[SYNC] JS accumulator resetado! timestamp: ${Date.now()}`);
+            }
         }
         
         // Acumula tempo real passado
@@ -1372,15 +1367,18 @@ function gameLoop(timestamp) {
         const scaledPlayableWidth = playableWidth * currentZoom;
         const scaledPlayableHeight = playableHeight * currentZoom;
         
-        // Obtém posição da primeira entidade para a câmera (interpolada)
+        // Obtém posição do jogador LOCAL para a câmera (interpolada)
+        // Encontra a entidade controlada por este cliente pelo controllerId
         let localPlayerX = fieldWidth / 2;  // Default: centro do campo
         let localPlayerY = fieldHeight / 2;
         
-        if (currentState.entities.length > 0) {
-            const current = currentState.entities[0];
-            const previous = (previousState && previousState.entities && previousState.entities[0])
-                ? previousState.entities[0]
-                : current;
+        const localControllerId = game.local_player_index();
+        const currentLocalEntity = currentState.entities.find(e => e.controllerId === localControllerId);
+        const previousLocalEntity = previousState?.entities?.find(e => e.controllerId === localControllerId);
+        
+        if (currentLocalEntity) {
+            const current = currentLocalEntity;
+            const previous = previousLocalEntity || current;
             localPlayerX = lerp(previous.x, current.x, alpha);
             localPlayerY = lerp(previous.y, current.y, alpha);
         }

@@ -6,8 +6,29 @@
 use crate::game_state::{GameState, FrameInput};
 use crate::physics::GameInput;
 use crate::math::Vec2;
-use rhai::{Engine, Scope, Dynamic, Map, ImmutableString};
+use rhai::{Engine, Scope, Dynamic, Map, ImmutableString, AST};
 use std::sync::{Arc, Mutex};
+use std::cell::RefCell;
+
+// Cache thread-local para o AST compilado
+thread_local! {
+    static SCRIPT_CACHE: RefCell<Option<CachedScript>> = RefCell::new(None);
+}
+
+/// Script Rhai pré-compilado para reutilização
+struct CachedScript {
+    source_hash: u64,
+    ast: AST,
+}
+
+/// Calcula hash simples de uma string
+fn hash_string(s: &str) -> u64 {
+    let mut hash: u64 = 5381;
+    for byte in s.bytes() {
+        hash = hash.wrapping_mul(33).wrapping_add(byte as u64);
+    }
+    hash
+}
 
 /// Motor de scripting Rhai com API bridge para o jogo
 pub struct ScriptEngine {
@@ -17,7 +38,28 @@ pub struct ScriptEngine {
 impl ScriptEngine {
     /// Cria um novo motor de scripting configurado para o jogo
     pub fn new() -> Result<Self, String> {
-        let engine = Engine::new();
+        let mut engine = Engine::new();
+        
+        // Registra funções utilitárias estáticas uma única vez
+        engine.register_fn("distance", |x1: f64, y1: f64, x2: f64, y2: f64| -> f64 {
+            let dx = x2 - x1;
+            let dy = y2 - y1;
+            (dx * dx + dy * dy).sqrt()
+        });
+        
+        engine.register_fn("normalize", |x: f64, y: f64| -> Dynamic {
+            let len = (x * x + y * y).sqrt();
+            let mut map = Map::new();
+            if len > 0.0001 {
+                map.insert("x".into(), Dynamic::from(x / len));
+                map.insert("y".into(), Dynamic::from(y / len));
+            } else {
+                map.insert("x".into(), Dynamic::from(0.0));
+                map.insert("y".into(), Dynamic::from(0.0));
+            }
+            Dynamic::from(map)
+        });
+        
         Ok(Self { engine })
     }
 
@@ -26,9 +68,45 @@ impl ScriptEngine {
         // Rhai não precisa pre-compilar scripts, vamos executar diretamente no on_tick
         Ok(())
     }
+    
+    /// Obtém ou compila o AST do script (cacheado)
+    fn get_or_compile_ast(&self, script: &str) -> Result<AST, String> {
+        let script_hash = hash_string(script);
+        
+        // Tenta usar o cache
+        let cached = SCRIPT_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            if let Some(cached) = cache.as_ref() {
+                if cached.source_hash == script_hash {
+                    return Some(cached.ast.clone());
+                }
+            }
+            None
+        });
+        
+        if let Some(ast) = cached {
+            return Ok(ast);
+        }
+        
+        // Compila e cacheia
+        let ast = self.engine.compile(script)
+            .map_err(|e| format!("Rhai compile error: {}", e))?;
+        
+        SCRIPT_CACHE.with(|cache| {
+            *cache.borrow_mut() = Some(CachedScript {
+                source_hash: script_hash,
+                ast: ast.clone(),
+            });
+        });
+        
+        Ok(ast)
+    }
 
     /// Executa o script a cada tick do jogo
     pub fn on_tick(&mut self, state: &mut GameState, inputs: &FrameInput, script: &str) -> Result<(), String> {
+        // Obtém AST cacheado
+        let ast = self.get_or_compile_ast(script)?;
+        
         // Buffer de comandos que o script vai preencher
         let commands = Arc::new(Mutex::new(ScriptCommands::default()));
         
@@ -48,7 +126,7 @@ impl ScriptEngine {
         let field_height = state.field.field_height;
         let inputs_copy = *inputs;
         
-        // === REGISTRA A API DO JOGO ===
+        // === REGISTRA A API DO JOGO (dinâmica por frame) ===
         
         // Constantes
         let mut scope = Scope::new();
@@ -145,31 +223,6 @@ impl ScriptEngine {
             });
         }
         
-        // distance(x1, y1, x2, y2) -> float
-        {
-            self.engine.register_fn("distance", |x1: f64, y1: f64, x2: f64, y2: f64| -> f64 {
-                let dx = x2 - x1;
-                let dy = y2 - y1;
-                (dx * dx + dy * dy).sqrt()
-            });
-        }
-        
-        // normalize(x, y) -> {x, y}
-        {
-            self.engine.register_fn("normalize", |x: f64, y: f64| -> Dynamic {
-                let len = (x * x + y * y).sqrt();
-                let mut map = Map::new();
-                if len > 0.0001 {
-                    map.insert("x".into(), Dynamic::from(x / len));
-                    map.insert("y".into(), Dynamic::from(y / len));
-                } else {
-                    map.insert("x".into(), Dynamic::from(0.0));
-                    map.insert("y".into(), Dynamic::from(0.0));
-                }
-                Dynamic::from(map)
-            });
-        }
-        
         // === FUNÇÕES DE AÇÃO (escrevem no buffer de comandos) ===
         
         // apply_impulse(id, x, y)
@@ -212,8 +265,8 @@ impl ScriptEngine {
             });
         }
         
-        // === EXECUTA O SCRIPT ===
-        self.engine.run_with_scope(&mut scope, script)
+        // === EXECUTA O SCRIPT COM AST PRÉ-COMPILADO ===
+        self.engine.run_ast_with_scope(&mut scope, &ast)
             .map_err(|e| format!("Rhai execution error: {}", e))?;
         
         // === APLICA OS COMANDOS NO GAMESTATE ===

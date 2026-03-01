@@ -43,21 +43,33 @@ if ball_pos == () {
 }
 
 // === Edge Detection (usando global_vars para rastrear estado anterior) ===
-let p1_btn_prev = get_global("p1_kick_prev");
-let p2_btn_prev = get_global("p2_kick_prev");
+// Agora usa um sistema de "já chutou enquanto segurava":
+// - Se segurar o botão perto da bola, chuta UMA vez
+// - Para chutar de novo, precisa soltar e apertar novamente
 
 let p1_btn_now = is_button_pressed(0, BTN_1);
 let p2_btn_now = is_button_pressed(1, BTN_1);
 
-let p1_just_pressed = p1_btn_now && (p1_btn_prev == 0.0);
-let p2_just_pressed = p2_btn_now && (p2_btn_prev == 0.0);
+// Flags que indicam se já chutou enquanto mantinha o botão pressionado
+let p1_kicked_while_held = get_global("p1_kicked_while_held");
+let p2_kicked_while_held = get_global("p2_kicked_while_held");
 
-// Atualiza estado para próximo frame
-set_global("p1_kick_prev", if p1_btn_now { 1.0 } else { 0.0 });
-set_global("p2_kick_prev", if p2_btn_now { 1.0 } else { 0.0 });
+// Se o botão foi solto, reseta o flag de "já chutou"
+if !p1_btn_now {
+    set_global("p1_kicked_while_held", 0.0);
+    p1_kicked_while_held = 0.0;
+}
+if !p2_btn_now {
+    set_global("p2_kicked_while_held", 0.0);
+    p2_kicked_while_held = 0.0;
+}
+
+// Pode chutar se: botão pressionado E ainda não chutou nessa "sessão"
+let p1_can_kick = p1_btn_now && (p1_kicked_while_held == 0.0);
+let p2_can_kick = p2_btn_now && (p2_kicked_while_held == 0.0);
 
 // === Chute Player 1 ===
-if p1_pos != () && p1_just_pressed {
+if p1_pos != () && p1_can_kick {
     let dist = distance(p1_pos.x, p1_pos.y, ball_pos.x, ball_pos.y);
     let p1_radius = get_radius(PLAYER1_ID);
     let ball_radius = get_radius(BALL_ID);
@@ -67,11 +79,13 @@ if p1_pos != () && p1_just_pressed {
         let dir_y = ball_pos.y - p1_pos.y;
         let dir = normalize(dir_x, dir_y);
         apply_impulse(BALL_ID, dir.x * KICK_FORCE, dir.y * KICK_FORCE);
+        // Marca que já chutou enquanto mantém pressionado
+        set_global("p1_kicked_while_held", 1.0);
     }
 }
 
 // === Chute Player 2 ===
-if p2_pos != () && p2_just_pressed {
+if p2_pos != () && p2_can_kick {
     let dist = distance(p2_pos.x, p2_pos.y, ball_pos.x, ball_pos.y);
     let p2_radius = get_radius(PLAYER2_ID);
     let ball_radius = get_radius(BALL_ID);
@@ -81,6 +95,8 @@ if p2_pos != () && p2_just_pressed {
         let dir_y = ball_pos.y - p2_pos.y;
         let dir = normalize(dir_x, dir_y);
         apply_impulse(BALL_ID, dir.x * KICK_FORCE, dir.y * KICK_FORCE);
+        // Marca que já chutou enquanto mantém pressionado
+        set_global("p2_kicked_while_held", 1.0);
     }
 }
 
