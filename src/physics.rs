@@ -10,13 +10,30 @@
 use crate::math::Vec2;
 use serde::{Deserialize, Serialize};
 
-/// Constantes de física do jogo (apenas timestep e bias)
+/// Constantes de física do jogo
+/// 
+/// Estas constantes são "implementation details" do motor de física.
+/// Valores cuidadosamente escolhidos para funcionar bem em qualquer tipo de jogo.
+/// Para ajustes específicos de gameplay, use as configurações do Stadium JSON.
 pub mod constants {
-    /// Tempo de um frame em segundos (60 FPS)
+    /// Tempo de um frame em segundos (60 FPS fixo para determinismo)
     pub const DT: f32 = 1.0 / 60.0;
     
-    /// Separação mínima após colisão (evita overlap)
+    /// Separação mínima após colisão (evita overlap residual)
     pub const COLLISION_BIAS: f32 = 0.01;
+    
+    /// Threshold mínimo de penetração para considerar colisão válida.
+    /// Valores menores são ruído numérico de ponto flutuante.
+    pub const MIN_PENETRATION_THRESHOLD: f32 = 0.001;
+    
+    /// Fator de movimento seguro por sub-step (70% do raio).
+    /// Garante que entidades nunca "pulem" através de paredes finas.
+    /// Valor derivado empiricamente: 0.7 oferece boa margem de segurança
+    /// sem criar sub-steps desnecessários.
+    pub const SAFE_MOVE_FACTOR: f32 = 0.7;
+    
+    /// Quadrado do fator de movimento seguro (pré-calculado para evitar multiplicação)
+    pub const SAFE_MOVE_FACTOR_SQ: f32 = SAFE_MOVE_FACTOR * SAFE_MOVE_FACTOR;
 }
 
 /// Bitmasks de colisão para o sistema de filtros

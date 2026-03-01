@@ -6,6 +6,11 @@
   "goal_width": 30.0,
   "goal_height": 140.0,
   
+  "physics_solver": {
+    "collision_iterations": 3,
+    "max_substeps": 8
+  },
+  
   "entities": {
     "player1": {
       "id": 0,
@@ -33,9 +38,9 @@
       "id": 2,
       "x": 420.0,
       "y": 200.0,
-      "radius": 10.0,
+      "radius": 6.0,
       "mass": 0.5,
-      "color": "#FFFFFF",
+      "color": "#FFFF00",
       "controller_id": -1,
       "c_group": 4,
       "c_mask": 255
@@ -51,12 +56,12 @@
   },
   
   "ball": {
-    "radius": 7.0,
+    "radius": 6.0,
     "mass": 0.5,
     "damping": 0.99,
     "max_speed": 15.0,
-    "bounciness": 0.2,
-    "color": "#FAD502"
+    "bounciness": 0.02,
+    "color": "#FFFF00"
   },
   
   "player": {
@@ -80,7 +85,7 @@
       "visuals": { "visible": true, "border_color": "rgba(255,255,255,0.3)", "border_width": 2 }
     },
     "wall": {
-      "physics": { "c_group": 8, "c_mask": 255, "bounciness": 0.7 },
+      "physics": { "c_group": 8, "c_mask": 255, "bounciness": 1.0 },
       "visuals": { "visible": false }
     },
     "cornerWall": {
@@ -88,11 +93,11 @@
       "visuals": { "visible": true, "border_color": "rgba(255,255,255,0.2)", "border_width": 3 }
     },
     "outerWall": {
-      "physics": { "c_group": 8, "c_mask": 7, "bounciness": 0.7 },
+      "physics": { "c_group": 8, "c_mask": 7, "bounciness": 1.0 },
       "visuals": { "visible": true, "border_color": "#3a7a1d", "border_width": 4 }
     },
     "ballWall": {
-      "physics": { "c_group": 8, "c_mask": 4, "bounciness": 0.6 },
+      "physics": { "c_group": 8, "c_mask": 4, "bounciness": 1.0 },
       "visuals": { "visible": false }
     },
     "goalWall": {

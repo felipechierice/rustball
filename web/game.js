@@ -233,6 +233,16 @@ function initGameEntities() {
         const c_mask = ball.c_mask ?? 0xFFFFFFFF;
         console.log(`Creating ball: c_group=${c_group}, c_mask=${c_mask}`);
         game.add_entity(ball.id, ball.x, ball.y, ball.radius, ball.mass, color, ball.controller_id, c_group, c_mask);
+        
+        // Aplica configurações de física da bola do JSON
+        const ballConfig = currentMapConfig.ball;
+        if (ballConfig) {
+            const restitution = ballConfig.bounciness ?? 0.5;
+            const damping = ballConfig.damping ?? 0.99;
+            const max_speed = ballConfig.max_speed ?? 15.0;
+            game.set_entity_physics(ball.id, restitution, damping, max_speed, 0.0);
+            console.log(`Ball physics: restitution=${restitution}, damping=${damping}, max_speed=${max_speed}`);
+        }
     }
     
     // Inicializa variáveis globais do mapa

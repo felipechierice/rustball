@@ -35,6 +35,9 @@ pub struct Stadium {
     /// Altura do gol
     #[serde(default = "default_goal_height")]
     pub goal_height: f32,
+    /// Configuração do solver de física
+    #[serde(default)]
+    pub physics_solver: PhysicsSolverConfig,
     /// Configuração da bola
     #[serde(default)]
     pub ball: BallConfigJson,
@@ -97,6 +100,37 @@ fn default_ball_damping() -> f32 { 0.99 }
 fn default_ball_max_speed() -> f32 { 15.0 }
 fn default_ball_bounciness() -> f32 { 0.5 }
 fn default_ball_color() -> String { "#ffffff".to_string() }
+
+/// Configuração do solver de física no JSON
+/// 
+/// Permite ajustar parâmetros do motor de física para diferentes tipos de jogos.
+/// Jogos de sinuca precisam de mais precisão, jogos casuais podem usar menos.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhysicsSolverConfig {
+    /// Número de iterações do solver de colisão por frame.
+    /// Mais iterações = mais precisão em cantos e múltiplas colisões simultâneas.
+    /// Recomendado: 2-3 para jogos casuais, 4-6 para sinuca/bilhar.
+    #[serde(default = "default_collision_iterations")]
+    pub collision_iterations: u8,
+    
+    /// Número máximo de sub-steps por frame para evitar tunneling.
+    /// Mais sub-steps = entidades mais rápidas podem existir sem atravessar paredes.
+    /// Recomendado: 4-8 para a maioria dos jogos, 12-16 para shooters com projéteis.
+    #[serde(default = "default_max_substeps")]
+    pub max_substeps: u8,
+}
+
+impl Default for PhysicsSolverConfig {
+    fn default() -> Self {
+        Self {
+            collision_iterations: default_collision_iterations(),
+            max_substeps: default_max_substeps(),
+        }
+    }
+}
+
+fn default_collision_iterations() -> u8 { 3 }
+fn default_max_substeps() -> u8 { 8 }
 
 /// Configuração do jogador no JSON
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -284,6 +318,8 @@ pub struct BakedStadium {
     pub goal_height: f32,
     /// Cor de fundo
     pub bg_color: String,
+    /// Configuração do solver de física
+    pub physics_solver: PhysicsSolverConfig,
     /// Primitivas de colisão (segmentos + círculos)
     pub physics_colliders: FieldWalls,
     /// Formas originais para renderização (sem decomposição)
@@ -482,6 +518,7 @@ impl Stadium {
             goal_width: self.goal_width,
             goal_height: self.goal_height,
             bg_color: self.bg_color.clone(),
+            physics_solver: self.physics_solver.clone(),
             physics_colliders: FieldWalls {
                 segments,
                 circles,

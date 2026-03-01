@@ -119,6 +119,10 @@ impl RustballGame {
         self.game_state = GameState::new();
         self.game_state.field = baked.physics_colliders.clone();
         
+        // Aplica configuração do solver de física do Stadium
+        self.game_state.solver_settings.collision_iterations = baked.physics_solver.collision_iterations;
+        self.game_state.solver_settings.max_substeps = baked.physics_solver.max_substeps;
+        
         // IMPORTANTE: Atualiza também o NetworkManager para que o modo online
         // use as mesmas paredes do stadium carregado
         self.network.update_game_config(baked.physics_colliders.clone());
@@ -231,6 +235,14 @@ impl RustballGame {
     #[wasm_bindgen]
     pub fn set_global_var(&mut self, key: &str, value: f32) {
         self.game_state.set_global_var(key.to_string(), value);
+    }
+    
+    /// Define propriedades físicas de uma entidade específica
+    #[wasm_bindgen]
+    pub fn set_entity_physics(&mut self, id: u32, restitution: f32, damping: f32, max_speed: f32, acceleration: f32) {
+        if let Some(entity) = self.game_state.entities.iter_mut().find(|e| e.id == id) {
+            entity.set_physics(restitution, damping, max_speed, acceleration);
+        }
     }
     
     /// Retorna o número de entidades no jogo
