@@ -48,6 +48,18 @@ let lastSuccessfulServer = null;
 let lastSuccessfulRoomId = null;
 let currentServerIndex = 0;
 
+// ==========================================
+// Sistema de Background Game Loop (Web Worker)
+// ==========================================
+// O Web Worker garante que o game loop continue rodando mesmo
+// quando a aba está inativa, mantendo a conexão WebRTC viva
+// e a física sincronizada.
+let tickWorker = null;
+let lastWorkerTick = 0;
+let workerTickAccumulator = 0;
+let isTabVisible = true;
+let backgroundFallbackInterval = null;
+
 // Feedback visual de chute (renderização apenas, não afeta física)
 let kickPressTimestamp = 0;
 const KICK_INDICATOR_MIN_DURATION = 100; // ms - tempo mínimo que o círculo de chute aparece
@@ -501,6 +513,124 @@ function showModal() {
 
 function hideModal() {
     document.getElementById('modal-overlay').classList.remove('visible');
+}
+
+// ==========================================
+// Sistema de Background Game Loop (Web Worker)
+// ==========================================
+
+/**
+ * Inicializa o Web Worker para game loop em background
+ * O Worker envia ticks de 60Hz que não são throttled pelo navegador
+ */
+function initTickWorker() {
+    try {
+        tickWorker = new Worker('tick-worker.js');
+        
+        tickWorker.onmessage = function(e) {
+            const { type, timestamp, delta } = e.data;
+            
+            if (type === 'tick') {
+                // Processa tick do Worker (principalmente para background)
+                handleWorkerTick(delta);
+            }
+        };
+        
+        tickWorker.onerror = function(err) {
+            console.warn('[Rustball] Web Worker error, using fallback:', err.message);
+            startBackgroundFallback();
+        };
+        
+        console.log('[Rustball] ✅ Web Worker initialized for background game loop');
+        return true;
+    } catch (err) {
+        console.warn('[Rustball] Web Worker not available, using fallback:', err.message);
+        startBackgroundFallback();
+        return false;
+    }
+}
+
+/**
+ * Fallback usando setInterval para navegadores sem Worker
+ * Nota: será throttled para ~1Hz em background, mas mantém rede viva
+ */
+function startBackgroundFallback() {
+    if (backgroundFallbackInterval) return;
+    
+    backgroundFallbackInterval = setInterval(() => {
+        // Só processa se a aba estiver em background
+        // (quando visível, o requestAnimationFrame cuida de tudo)
+        if (!isTabVisible && game) {
+            handleWorkerTick(FIXED_TIMESTEP);
+        }
+    }, FIXED_TIMESTEP);
+    
+    console.log('[Rustball] ⚠️ Using setInterval fallback for background processing');
+}
+
+/**
+ * Processa um tick vindo do Worker ou fallback
+ * Este é o coração do sistema de background - mantém física e rede rodando
+ */
+function handleWorkerTick(delta) {
+    // Só processa ticks do Worker quando a aba está em BACKGROUND
+    // Quando a aba está visível, o requestAnimationFrame processa tudo
+    // para manter a interpolação visual funcionando corretamente
+    if (isTabVisible) return;
+    
+    if (!game) return;
+    
+    // Polling de rede - CRÍTICO para manter WebRTC vivo em background
+    if (game.poll_network) {
+        const justConnected = game.poll_network();
+        if (justConnected) {
+            workerTickAccumulator = 0;
+        }
+    }
+    
+    // Processa física em background
+    workerTickAccumulator += delta;
+    
+    // Limita catch-up para evitar espiral da morte
+    if (workerTickAccumulator > MAX_DELTA_TIME) {
+        workerTickAccumulator = MAX_DELTA_TIME;
+    }
+    
+    while (workerTickAccumulator >= FIXED_TIMESTEP) {
+        game.set_input(inputState);
+        game.update(FIXED_TIMESTEP);
+        workerTickAccumulator -= FIXED_TIMESTEP;
+    }
+}
+
+/**
+ * Handler para mudança de visibilidade da aba
+ * Sincroniza os accumulators quando a aba volta ao foco
+ */
+function handleVisibilityChange() {
+    const wasVisible = isTabVisible;
+    isTabVisible = !document.hidden;
+    
+    if (!wasVisible && isTabVisible) {
+        // Aba voltou ao foco - sincroniza o accumulator
+        // O Worker já processou os ticks em background,
+        // então resetamos o accumulator do render loop
+        accumulator = workerTickAccumulator;
+        lastTime = performance.now();
+        
+        // Atualiza os snapshots para evitar interpolação com estado antigo
+        // Isso previne "teleporte" visual quando a aba volta
+        if (game) {
+            previousState = captureSnapshot(game);
+            currentState = captureSnapshot(game);
+        }
+        
+        console.log('[Rustball] Tab visible - synced accumulators');
+    } else if (wasVisible && !isTabVisible) {
+        // Aba perdeu foco - sincroniza para o Worker
+        workerTickAccumulator = accumulator;
+        console.log('[Rustball] Tab hidden - Worker taking over');
+    }
 }
 
 // ==========================================
@@ -1630,6 +1760,18 @@ async function main() {
     // Configura input e UI
     setupInput();
     setupUI();
+
+    // ==========================================
+    // Sistema de Background Game Loop
+    // ==========================================
+    // Inicializa Web Worker para manter o jogo rodando em background
+    initTickWorker();
+    
+    // Listener de visibilidade para sincronizar quando a aba volta ao foco
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    
+    // Inicializa estado de visibilidade
+    isTabVisible = !document.hidden;
 
     // ARQUITETURA "SEMPRE ONLINE": Cria sala automaticamente ao iniciar
     // Isso elimina a necessidade de um botão "Criar Sala" separado
