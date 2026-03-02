@@ -63,7 +63,7 @@
     "radius": 15.0,
     "mass": 1.0,
     "acceleration": 0.1,
-    "max_speed": 5.0,
+    "max_speed": 2.5,
     "damping": 0.96,
     "kick_strength": 7.0,
     "kick_radius": 28.0,
@@ -80,7 +80,7 @@
       "visuals": { "visible": true, "border_color": "rgba(255,255,255,0.3)", "border_width": 2 }
     },
     "wall": {
-      "physics": { "c_group": 8, "c_mask": 255, "bounciness": 1.0 },
+      "physics": { "c_group": 8, "c_mask": 255, "bounciness": 1.5 },
       "visuals": { "visible": false }
     },
     "cornerWall": {
@@ -88,11 +88,11 @@
       "visuals": { "visible": true, "border_color": "rgba(255,255,255,0.2)", "border_width": 3 }
     },
     "outerWall": {
-      "physics": { "c_group": 8, "c_mask": 7, "bounciness": 1.0 },
+      "physics": { "c_group": 8, "c_mask": 7, "bounciness": 1.5 },
       "visuals": { "visible": true, "border_color": "#3a7a1d", "border_width": 4 }
     },
     "ballWall": {
-      "physics": { "c_group": 8, "c_mask": 4, "bounciness": 1.0 },
+      "physics": { "c_group": 8, "c_mask": 4, "bounciness": 1.5 },
       "visuals": { "visible": false }
     },
     "goalWall": {

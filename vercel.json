@@ -5,7 +5,8 @@
   "rewrites": [
     { "source": "/", "destination": "/web/index.html" },
     { "source": "/game.js", "destination": "/web/game.js" },
-    { "source": "/default_map.json", "destination": "/web/default_map.json" }
+    { "source": "/default_map.json", "destination": "/web/default_map.json" },
+    { "source": "/soccer.rhai", "destination": "/web/soccer.rhai" }
   ],
   "headers": [
     {

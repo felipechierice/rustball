@@ -15,7 +15,7 @@ use ggrs::{
     Config, GgrsError, GgrsRequest, InputStatus, P2PSession, PlayerHandle, PlayerType,
     SessionBuilder, SessionState,
 };
-use matchbox_socket::{PeerId, WebRtcSocket};
+use matchbox_socket::{PeerId, WebRtcSocket, WebRtcSocketBuilder, RtcIceServerConfig};
 
 // Função auxiliar para logging no console do navegador
 fn log(s: &str) {
@@ -113,6 +113,12 @@ pub struct PeerSpawnConfig {
     pub c_group: u32,
     /// Máscara de colisão (bitmask)
     pub c_mask: u32,
+    /// Aceleração do jogador
+    pub acceleration: f32,
+    /// Velocidade máxima
+    pub max_speed: f32,
+    /// Damping (atrito)
+    pub damping: f32,
 }
 
 impl Default for PeerSpawnConfig {
@@ -127,6 +133,9 @@ impl Default for PeerSpawnConfig {
             controller_id: 1,
             c_group: 2,   // bit 1
             c_mask: 11,   // bits 0,1,3 = players + paredes externas
+            acceleration: 0.1,
+            max_speed: 5.0,
+            damping: 0.96,
         }
     }
 }
@@ -203,12 +212,15 @@ pub struct NetworkManager {
     
     /// Último tick recebido do host (para peers se sincronizarem)
     /// O host usa isso para enviar seu tick, peers usam para comparar
+    #[allow(dead_code)]
     host_tick_reference: u32,
     
     /// Contador para envio periódico de sync (host envia a cada N ticks)
+    #[allow(dead_code)]
     sync_send_counter: u32,
     
     /// Diferença de ticks detectada (positivo = peer atrasado, negativo = peer adiantado)
+    #[allow(dead_code)]
     tick_drift: i32,
 }
 
@@ -257,9 +269,11 @@ impl NetworkManager {
     /// Chamado pelo JS com base nas configurações do mapa
     pub fn set_peer_spawn_config(&mut self, entity_id: u32, x: f32, y: f32, 
                                   radius: f32, mass: f32, color: u32, controller_id: usize,
-                                  c_group: u32, c_mask: u32) {
+                                  c_group: u32, c_mask: u32, acceleration: f32, 
+                                  max_speed: f32, damping: f32) {
         self.peer_spawn_config = PeerSpawnConfig {
-            entity_id, x, y, radius, mass, color, controller_id, c_group, c_mask
+            entity_id, x, y, radius, mass, color, controller_id, c_group, c_mask,
+            acceleration, max_speed, damping
         };
     }
     
@@ -310,8 +324,29 @@ impl NetworkManager {
         // Constrói URL com room ID
         let full_url = format!("{}/{}", signaling_url, room_id);
         
-        // Cria o socket WebRTC
-        let (socket, loop_fut) = WebRtcSocket::new_reliable(&full_url);
+        // Configura servidores ICE (STUN/TURN) para atravessar NAT
+        // STUN é suficiente para a maioria dos casos, TURN é necessário para NATs simétricos
+        let ice_config = RtcIceServerConfig {
+            urls: vec![
+                // Servidores STUN públicos do Google
+                "stun:stun.l.google.com:19302".to_string(),
+                "stun:stun1.l.google.com:19302".to_string(),
+                "stun:stun2.l.google.com:19302".to_string(),
+                "stun:stun3.l.google.com:19302".to_string(),
+                "stun:stun4.l.google.com:19302".to_string(),
+                // Outros servidores STUN públicos como fallback
+                "stun:stun.stunprotocol.org:3478".to_string(),
+                "stun:stun.voip.blackberry.com:3478".to_string(),
+            ],
+            username: None,
+            credential: None,
+        };
+        
+        // Cria o socket WebRTC usando o builder com configuração ICE
+        let (socket, loop_fut) = WebRtcSocketBuilder::new(&full_url)
+            .ice_server(ice_config)
+            .add_reliable_channel()
+            .build();
         
         // O loop do socket precisa rodar em background
         wasm_bindgen_futures::spawn_local(async move {
@@ -553,7 +588,6 @@ impl NetworkManager {
         // Rastreia se houve rollback neste frame
         let mut had_rollback = false;
         let mut rollback_frames = 0u8;
-        let mut frames_advanced = 0u32;
 
         // Processa frame
         match session.advance_frame() {
@@ -600,8 +634,8 @@ impl NetworkManager {
                                 &mut self.game_state,
                                 &frame_input,
                                 self.game_script.as_deref(),
+                                self.local_handle.map(|h| h as usize),
                             );
-                            frames_advanced += 1;
                         }
                     }
                 }
@@ -693,6 +727,11 @@ impl NetworkManager {
             );
             peer_entity.set_controller(config.controller_id);
             peer_entity.set_color(config.color);
+            
+            // Aplica propriedades de física configuradas no mapa
+            peer_entity.acceleration = config.acceleration;
+            peer_entity.max_speed = config.max_speed;
+            peer_entity.damping = config.damping;
             
             self.game_state.entities.push(peer_entity);
         }

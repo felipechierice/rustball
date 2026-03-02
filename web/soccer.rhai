@@ -1,157 +1,141 @@
 // ============================================
-// SOCCER MODE v2.0 - Vector Flow Engine
+// SOCCER MODE v3.2 - HOLD-TO-KICK + COOLDOWN
 // ============================================
+// PLAYER1_ID, PLAYER2_ID, BALL_ID injetados pelo Rust
+// INPUT_0, INPUT_1, BTN_1 são i64
 
-// IDs e Constantes
-let PLAYER1_ID = 0;
-let PLAYER2_ID = 1;
-let BALL_ID = 2;
+// === Constantes de Gameplay ===
+let KICK_DISTANCE = 25.0;
+let KICK_FORCE = 5.0;
 
-let KICK_DISTANCE = 35.0; // Um pouco maior pois agora usamos bounding_radius
-let KICK_FORCE = 12.0;
+// === Cores (RGBA) ===
+let COLOR_P1 = 0xFF3333FF;      // Vermelho
+let COLOR_P2 = 0x3333FFFF;      // Azul
+let COLOR_BALL = 0xFFFF00FF;    // Amarelo
+let COLOR_WHITE = 0xFFFFFFFF;   // Branco
 
-// Cores Originais (para resetar o feedback)
-let COLOR_RED = 0xE56E56;
-let COLOR_BLUE = 0x5689E5;
-let COLOR_WHITE = 0xFFFFFF;
+// === Validação ===
+if PLAYER1_ID < 0 || BALL_ID < 0 { return; }
+let has_p2 = PLAYER2_ID >= 0;
 
-// --- FUNÇÕES AUXILIARES ---
+// === CONFIGURAÇÃO DA CÂMERA ===
+// Cada cliente segue seu próprio player (LOCAL_PLAYER_ID = player controlável por este cliente)
+camera_track(LOCAL_PLAYER_ID);
+camera_set_smoothing(0.1);    // Follow suave (10% por frame = ~0.16s para 90% da distância)
+// Zoom controlado manualmente pelas teclas 1-7 (não definido por script)
 
-// Faz o jogador piscar branco ao chutar
-// Nota: Rhai não captura variáveis do escopo externo em funções, então passamos a cor
-fn flash_player(id, color) {
-    set_color(id, color); 
-    // Precisaria de um timer para voltar a cor, ou resetamos no próximo frame
-    // Simplificação: Deixa branco por 1 frame (o loop do jogo redesenha depois)
-}
-
-// Cria uma explosão de confetes (NOVA API: Spawn)
-fn spawn_confetti(x, y, color) {
-    // Cria 5 partículas
-    for i in 0..5 {
-        // ID 0 deixa o sistema gerar o ID. Tipo 1 = Box (exemplo)
-        // Nota: Assumindo que no JSON o tipo 1 está configurado ou usamos default
-        let p_id = spawn_entity(1, x, y); 
-        
-        // Espalha em direções aleatórias (simuladas aqui simples)
-        let vx = (i * 2.0) - 5.0; 
-        let vy = -5.0 - (i * 1.0);
-        
-        set_vel(p_id, vx, vy);
-        set_color(p_id, color);
-        set_shape_rect(p_id, 4.0, 4.0); // Partícula quadrada!
-        set_damping(p_id, 0.95);  // Freia rápido (linear damping)
-        
-        // O ideal seria destruir depois de um tempo, 
-        // mas por enquanto ficam no campo como "sujeira" de batalha
-    }
-}
-
-// --- LOOP PRINCIPAL ---
-
+// === Posições ===
 let p1_pos = get_pos(PLAYER1_ID);
-let p2_pos = get_pos(PLAYER2_ID);
 let ball_pos = get_pos(BALL_ID);
+if p1_pos == () || ball_pos == () { return; }
 
-if !exists(BALL_ID) { return; }
+let p2_pos = if has_p2 { get_pos(PLAYER2_ID) } else { () };
 
-// Reset de cores (caso tenham piscado no frame anterior)
-set_color(PLAYER1_ID, COLOR_RED);
-set_color(PLAYER2_ID, COLOR_BLUE);
+// === Input ===
+let p1_btn = (INPUT_0 % 2) != 0;
+let p2_btn = (INPUT_1 % 2) != 0;
 
-// Controle de Input (Mesma lógica de cooldown)
-let p1_btn = is_button_pressed(0, BTN_1);
-let p2_btn = is_button_pressed(1, BTN_1);
+// === Sistema "Um Chute Por Press" ===
+// kicked = já chutou durante este press (resetado quando solta o botão)
+let p1_kicked = get_global("p1_kicked");
+let p2_kicked = get_global("p2_kicked");
 
-let p1_held = get_global("p1_held");
-let p2_held = get_global("p2_held");
+// Se soltou o botão, reseta a flag de "já chutou"
+if !p1_btn { p1_kicked = 0.0; set_global("p1_kicked", 0.0); }
+if !p2_btn { p2_kicked = 0.0; set_global("p2_kicked", 0.0); }
 
-if !p1_btn { set_global("p1_held", 0.0); p1_held = 0.0; }
-if !p2_btn { set_global("p2_held", 0.0); p2_held = 0.0; }
+// === CHUTE PLAYER 1 ===
+let dist_p1 = distance(p1_pos.x, p1_pos.y, ball_pos.x, ball_pos.y);
 
-// --- LÓGICA DE CHUTE PLAYER 1 ---
-if p1_btn && p1_held == 0.0 {
-    let dist = distance(p1_pos.x, p1_pos.y, ball_pos.x, ball_pos.y);
+// Chuta se: botão pressionado E ainda não chutou neste press E está perto
+if p1_btn && p1_kicked == 0.0 && dist_p1 < KICK_DISTANCE {
+    let dx = ball_pos.x - p1_pos.x;
+    let dy = ball_pos.y - p1_pos.y;
+    let dir = normalize(dx, dy);
     
-    // Check de distância
-    if dist < KICK_DISTANCE {
-        let dx = ball_pos.x - p1_pos.x;
-        let dy = ball_pos.y - p1_pos.y;
-        let dir = normalize(dx, dy);
-        
-        // 1. Aplica Força Linear (NOVA API)
-        apply_impulse(BALL_ID, dir.x * KICK_FORCE, dir.y * KICK_FORCE);
-        
-        // 2. Aplica Rotação (A bola gira conforme a direção do chute)
-        // Um chute forte faz a bola girar visualmente
-        set_angular_vel(BALL_ID, 15.0); 
-        
-        // 3. Feedback Visual (Piscar)
-        flash_player(PLAYER1_ID, COLOR_WHITE);
-        
-        set_global("p1_held", 1.0);
-    }
+    apply_impulse(BALL_ID, dir.x * KICK_FORCE, dir.y * KICK_FORCE);
+    set_angular_vel(BALL_ID, 12.0);
+    
+    // Marca que já chutou neste press
+    set_global("p1_kicked", 1.0);
 }
 
-// --- LÓGICA DE CHUTE PLAYER 2 ---
-if p2_btn && p2_held == 0.0 {
-    let dist = distance(p2_pos.x, p2_pos.y, ball_pos.x, ball_pos.y);
+// === CHUTE PLAYER 2 (só se existir) ===
+if has_p2 && p2_pos != () {
+    let dist_p2 = distance(p2_pos.x, p2_pos.y, ball_pos.x, ball_pos.y);
     
-    if dist < KICK_DISTANCE {
+    if p2_btn && p2_kicked == 0.0 && dist_p2 < KICK_DISTANCE {
         let dx = ball_pos.x - p2_pos.x;
         let dy = ball_pos.y - p2_pos.y;
         let dir = normalize(dx, dy);
         
         apply_impulse(BALL_ID, dir.x * KICK_FORCE, dir.y * KICK_FORCE);
+        set_angular_vel(BALL_ID, -12.0);
         
-        // Gira pro outro lado só pra variar
-        set_angular_vel(BALL_ID, -15.0);
-        
-        flash_player(PLAYER2_ID, COLOR_WHITE);
-        
-        set_global("p2_held", 1.0);
+        set_global("p2_kicked", 1.0);
     }
 }
 
-// --- GOL E PARTICULAS ---
-let ball_r = get_radius(BALL_ID); // Usa o helper de compatibilidade
+// === Cores (DEPOIS do chute, para flash imediato) ===
+// Atualiza p1_kicked/p2_kicked para checar se está segurando
+p1_kicked = get_global("p1_kicked");
+p2_kicked = get_global("p2_kicked");
 
-if ball_pos.x + ball_r < 0.0 {
-    // GOL AZUL
-    let s = get_global("score_blue") + 1.0;
-    set_global("score_blue", s);
-    
-    // Solta confetes na posição do gol
-    spawn_confetti(0.0, field_height/2.0, COLOR_BLUE);
-    
-    // Reset (Teleport)
-    teleport(BALL_ID, field_width/2.0, field_height/2.0);
-    set_vel(BALL_ID, 0.0, 0.0);
-    set_angular_vel(BALL_ID, 0.0); // Para a bola de girar
-    
-    teleport(PLAYER1_ID, 200.0, 200.0);
-    teleport(PLAYER2_ID, 640.0, 200.0);
-    set_vel(PLAYER1_ID, 0.0, 0.0);
-    set_vel(PLAYER2_ID, 0.0, 0.0);
+// Define cores de preenchimento (sempre iguais)
+set_color(PLAYER1_ID, COLOR_P1);
+set_color(BALL_ID, COLOR_BALL);
+set_border_color(BALL_ID, 0x000000FF); // Preto
+
+// Define cores de borda (branca enquanto segura o botão antes de chutar)
+if p1_btn && p1_kicked == 0.0 {
+    set_border_color(PLAYER1_ID, COLOR_WHITE);
+} else {
+    set_border_color(PLAYER1_ID, 0x000000FF); // Preto
 }
 
-if ball_pos.x - ball_r > field_width {
-    // GOL VERMELHO
-    let s = get_global("score_red") + 1.0;
-    set_global("score_red", s);
+if has_p2 && p2_pos != () {
+    set_color(PLAYER2_ID, COLOR_P2);
+    if p2_btn && p2_kicked == 0.0 {
+        set_border_color(PLAYER2_ID, COLOR_WHITE);
+    } else {
+        set_border_color(PLAYER2_ID, 0x000000FF); // Preto
+    }
+}
+
+// === DETECÇÃO DE GOL ===
+let ball_r = get_radius(BALL_ID);
+
+// Gol esquerdo (P2 marca)
+if ball_pos.x + ball_r < 0.0 {
+    set_global("score_blue", get_global("score_blue") + 1.0);
     
-    spawn_confetti(field_width, field_height/2.0, COLOR_RED);
-    
-    teleport(BALL_ID, field_width/2.0, field_height/2.0);
+    teleport(BALL_ID, field_width / 2.0, field_height / 2.0);
     set_vel(BALL_ID, 0.0, 0.0);
     set_angular_vel(BALL_ID, 0.0);
     
-    teleport(PLAYER1_ID, 200.0, 200.0);
-    teleport(PLAYER2_ID, 640.0, 200.0);
+    teleport(PLAYER1_ID, 200.0, field_height / 2.0);
     set_vel(PLAYER1_ID, 0.0, 0.0);
-    set_vel(PLAYER2_ID, 0.0, 0.0);
+    if has_p2 {
+        teleport(PLAYER2_ID, 640.0, field_height / 2.0);
+        set_vel(PLAYER2_ID, 0.0, 0.0);
+    }
 }
 
-// Timer
-let t = get_global("game_time");
-set_global("game_time", t + (1.0/60.0));
+// Gol direito (P1 marca)
+if ball_pos.x - ball_r > field_width {
+    set_global("score_red", get_global("score_red") + 1.0);
+    
+    teleport(BALL_ID, field_width / 2.0, field_height / 2.0);
+    set_vel(BALL_ID, 0.0, 0.0);
+    set_angular_vel(BALL_ID, 0.0);
+    
+    teleport(PLAYER1_ID, 200.0, field_height / 2.0);
+    set_vel(PLAYER1_ID, 0.0, 0.0);
+    if has_p2 {
+        teleport(PLAYER2_ID, 640.0, field_height / 2.0);
+        set_vel(PLAYER2_ID, 0.0, 0.0);
+    }
+}
+
+// === Timer ===
+set_global("game_time", get_global("game_time") + (1.0 / 60.0));

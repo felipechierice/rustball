@@ -121,6 +121,9 @@ pub struct Entity {
     
     /// Cor da entidade (RGBA em hex, ex: 0xFF0000FF = vermelho opaco)
     pub color: u32,
+    
+    /// Cor da borda da entidade (RGBA em hex, None = usa cor padrão preta)
+    pub border_color: Option<u32>,
 }
 
 impl Entity {
@@ -161,6 +164,7 @@ impl Entity {
             c_mask,
             controller_id: None,
             color: 0xFFFFFFFF, // Branco por padrão
+            border_color: None,
         }
     }
     
@@ -202,6 +206,7 @@ impl Entity {
             c_mask,
             controller_id: None,
             color: 0xFFFFFFFF,
+            border_color: None,
         }
     }
     
@@ -241,6 +246,7 @@ impl Entity {
             c_mask,
             controller_id: None,
             color: 0xFFFFFFFF,
+            border_color: None,
         }
     }
     
@@ -369,6 +375,7 @@ impl Default for Entity {
             c_mask: 0xFFFFFFFF, // Colide com tudo por padrão
             controller_id: None,
             color: 0xFFFFFFFF,
+            border_color: None,
         }
     }
 }

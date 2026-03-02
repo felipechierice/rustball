@@ -4,7 +4,7 @@
 //! e gerenciar as conexões de rede.
 
 use crate::game_state::{advance_frame_with_script, simulate_future_with_script, FrameInput, GameState};
-use crate::network::{AdvanceResult, ConnectionState, NetworkManager};
+use crate::network::{ConnectionState, NetworkManager};
 use crate::physics::{FieldWalls, GameInput};
 use crate::stadium::{BakedStadium, RenderShape, Stadium};
 
@@ -144,7 +144,8 @@ impl RustballGame {
         
         // Teste de sintaxe/compilação (executa com estado atual)
         let inputs = FrameInput::new();
-        engine.on_tick(&mut self.game_state, &inputs, script)
+        let local_player = self.network.local_player_handle().map(|h| h as usize);
+        engine.on_tick(&mut self.game_state, &inputs, script, local_player)
             .map_err(|e| JsValue::from_str(&format!("Script error: {}", e)))?;
         
         self.game_script = Some(script.to_string());
@@ -162,9 +163,11 @@ impl RustballGame {
     #[wasm_bindgen]
     pub fn set_peer_spawn_config(&mut self, entity_id: u32, x: f32, y: f32,
                                   radius: f32, mass: f32, color: u32, controller_id: u32,
-                                  c_group: u32, c_mask: u32) {
+                                  c_group: u32, c_mask: u32, acceleration: f32,
+                                  max_speed: f32, damping: f32) {
         self.network.set_peer_spawn_config(
-            entity_id, x, y, radius, mass, color, controller_id as usize, c_group, c_mask
+            entity_id, x, y, radius, mass, color, controller_id as usize, c_group, c_mask,
+            acceleration, max_speed, damping
         );
     }
     
@@ -374,6 +377,30 @@ impl RustballGame {
         // Atualiza no network manager para multiplayer
         self.network.set_local_username(username);
     }
+    
+    /// Define o zoom da câmera manualmente (para controles do usuário como teclas 1-7)
+    /// NOTA: O zoom é local por cliente, não precisa ser sincronizado em multiplayer
+    #[wasm_bindgen]
+    pub fn set_camera_zoom(&mut self, zoom: f32) {
+        let clamped_zoom = zoom.max(0.1).min(10.0);
+        
+        if self.offline_mode {
+            self.game_state.camera.zoom = clamped_zoom;
+        } else {
+            // No modo online, modifica diretamente o estado de renderização
+            // A câmera é local por cliente, não precisa sincronização
+            // Mas o script pode sobrescrever no próximo frame
+            self.game_state.camera.zoom = clamped_zoom;
+        }
+    }
+    
+    /// Define o tamanho da viewport para cálculo de limites da câmera
+    /// Deve ser chamado quando o canvas redimensionar
+    #[wasm_bindgen]
+    pub fn set_camera_viewport(&mut self, width: f32, height: f32) {
+        self.game_state.camera.viewport_width = width;
+        self.game_state.camera.viewport_height = height;
+    }
 
     /// Atualiza o jogo (chamado a cada frame do requestAnimationFrame)
     /// 
@@ -426,6 +453,7 @@ impl RustballGame {
             &mut self.game_state,
             &frame_input,
             self.game_script.as_deref(),
+            None, // Offline mode - no network local player
         );
     }
 
@@ -473,6 +501,7 @@ impl RustballGame {
             &mut self.game_state,
             &frame_input,
             self.game_script.as_deref(),
+            self.network.local_player_handle().map(|h| h as usize),
         );
         
         // Sincroniza estado com o network manager para late join
@@ -539,7 +568,7 @@ impl RustballGame {
         
         let frames_ahead = base_frames_ahead;
         
-        let display_state = if frames_ahead > 0 {
+        let mut display_state = if frames_ahead > 0 {
             if self.offline_mode {
                 // Modo offline: extrapola usando o input atual
                 let mut future_input = FrameInput::new();
@@ -569,6 +598,10 @@ impl RustballGame {
         } else {
             state.clone()
         };
+        
+        // IMPORTANTE: Aplica configurações de câmera locais (não sincronizadas)
+        // O zoom é uma preferência visual do cliente, não deve ser sincronizada
+        display_state.camera.zoom = self.game_state.camera.zoom;
         
         RenderState::from_game_state(&display_state)
     }
@@ -712,11 +745,19 @@ pub struct RenderState {
     /// Cores (formato u32 ARGB: 0xAARRGGBB)
     colors: Vec<u32>,
     
+    /// Cores da borda (formato u32 ARGB: 0xAARRGGBB, 0 = sem cor de borda customizada)
+    border_colors: Vec<u32>,
+    
     /// Controller IDs (-1 se não controlável)
     controller_ids: Vec<i32>,
     
     /// Tick atual
     tick: u32,
+    
+    /// Estado da câmera
+    camera_x: f32,
+    camera_y: f32,
+    camera_zoom: f32,
 }
 
 impl RenderState {
@@ -733,6 +774,7 @@ impl RenderState {
         let mut rotations = Vec::with_capacity(count);
         let mut shape_types = Vec::with_capacity(count);
         let mut colors = Vec::with_capacity(count);
+        let mut border_colors = Vec::with_capacity(count);
         let mut controller_ids = Vec::with_capacity(count);
         
         for entity in &state.entities {
@@ -758,6 +800,7 @@ impl RenderState {
             }
             
             colors.push(entity.color);
+            border_colors.push(entity.border_color.unwrap_or(0));
             controller_ids.push(entity.controller_id.map(|c| c as i32).unwrap_or(-1));
         }
         
@@ -770,8 +813,12 @@ impl RenderState {
             rotations,
             shape_types,
             colors,
+            border_colors,
             controller_ids,
             tick: state.tick,
+            camera_x: state.camera.x,
+            camera_y: state.camera.y,
+            camera_zoom: state.camera.zoom,
         }
     }
 }
@@ -838,6 +885,12 @@ impl RenderState {
         self.colors.get(i).copied().unwrap_or(0xFFFFFFFF)
     }
     
+    /// Cor da borda da entidade i (formato u32 ARGB, 0 = sem borda customizada)
+    #[wasm_bindgen]
+    pub fn entity_border_color(&self, i: usize) -> u32 {
+        self.border_colors.get(i).copied().unwrap_or(0)
+    }
+    
     /// Controller ID da entidade i (-1 se não controlável)
     #[wasm_bindgen]
     pub fn entity_controller_id(&self, i: usize) -> i32 {
@@ -900,10 +953,34 @@ impl RenderState {
         self.colors.clone()
     }
     
+    /// Array de cores de borda
+    #[wasm_bindgen(getter)]
+    pub fn border_colors(&self) -> Vec<u32> {
+        self.border_colors.clone()
+    }
+    
     /// Array de controller IDs
     #[wasm_bindgen(getter)]
     pub fn controller_ids(&self) -> Vec<i32> {
         self.controller_ids.clone()
+    }
+    
+    /// Posição X da câmera
+    #[wasm_bindgen]
+    pub fn camera_x(&self) -> f32 {
+        self.camera_x
+    }
+    
+    /// Posição Y da câmera
+    #[wasm_bindgen]
+    pub fn camera_y(&self) -> f32 {
+        self.camera_y
+    }
+    
+    /// Zoom da câmera (1.0 = padrão)
+    #[wasm_bindgen]
+    pub fn camera_zoom(&self) -> f32 {
+        self.camera_zoom
     }
 }
 

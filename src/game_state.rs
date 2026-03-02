@@ -13,6 +13,89 @@ use std::collections::HashMap;
 /// Número máximo de jogadores por partida
 pub const MAX_PLAYERS: usize = 6;
 
+/// Estado da câmera para controle de visualização
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Camera {
+    /// Posição X da câmera (centro da visualização)
+    pub x: f32,
+    /// Posição Y da câmera (centro da visualização)
+    pub y: f32,
+    /// Nível de zoom (1.0 = padrão, 2.0 = 2x zoom in)
+    pub zoom: f32,
+    /// ID da entidade sendo seguida (-1 se modo estático)
+    pub target_id: i32,
+    /// Suavização do tracking (0.0 = instantâneo, maior = mais suave)
+    pub smoothing: f32,
+    /// Largura da viewport em pixels (definida pelo JS)
+    #[serde(default = "default_viewport_width")]
+    pub viewport_width: f32,
+    /// Altura da viewport em pixels (definida pelo JS)
+    #[serde(default = "default_viewport_height")]
+    pub viewport_height: f32,
+}
+
+fn default_viewport_width() -> f32 { 1280.0 }
+fn default_viewport_height() -> f32 { 720.0 }
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            x: 420.0,  // Centro do campo padrão (840/2)
+            y: 200.0,  // Centro do campo padrão (400/2)
+            zoom: 1.4, // Zoom padrão confortável para visualização
+            target_id: -1,
+            smoothing: 0.1,
+            viewport_width: 1280.0,
+            viewport_height: 720.0,
+        }
+    }
+}
+
+impl Camera {
+    /// Atualiza a posição da câmera para seguir uma entidade
+    /// field_width e field_height são usados para fazer clamping
+    /// viewport_width e viewport_height são o tamanho da tela em pixels
+    pub fn update_tracking(&mut self, entities: &[Entity], field_width: f32, field_height: f32, viewport_width: f32, viewport_height: f32) {
+        if self.target_id < 0 {
+            return;
+        }
+        
+        // Encontra a entidade alvo
+        if let Some(target) = entities.iter().find(|e| e.id == self.target_id as u32) {
+            // Aplica suavização (lerp)
+            // smoothing representa a velocidade de follow (0.0 = não segue, 1.0 = instantâneo)
+            let factor = self.smoothing.max(0.0).min(1.0);
+            let target_x = self.x + (target.pos.x - self.x) * factor;
+            let target_y = self.y + (target.pos.y - self.y) * factor;
+            
+            // Calcula a área visível em coordenadas do mundo (considerando zoom)
+            let visible_width = viewport_width / self.zoom;
+            let visible_height = viewport_height / self.zoom;
+            
+            // Se o campo inteiro cabe na tela, centraliza no campo
+            if visible_width >= field_width && visible_height >= field_height {
+                self.x = field_width / 2.0;
+                self.y = field_height / 2.0;
+            } else {
+                // Aplica clamping para não mostrar área fora do campo
+                let half_visible_w = visible_width / 2.0;
+                let half_visible_h = visible_height / 2.0;
+                
+                // Clamp X: câmera não pode ir além das bordas do campo
+                let min_x = half_visible_w.min(field_width / 2.0);
+                let max_x = (field_width - half_visible_w).max(field_width / 2.0);
+                
+                // Clamp Y: câmera não pode ir além das bordas do campo
+                let min_y = half_visible_h.min(field_height / 2.0);
+                let max_y = (field_height - half_visible_h).max(field_height / 2.0);
+                
+                self.x = target_x.clamp(min_x, max_x);
+                self.y = target_y.clamp(min_y, max_y);
+            }
+        }
+    }
+}
+
 /// Configuração do solver de física (copiada do Stadium para ser serializável)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhysicsSolverSettings {
@@ -72,6 +155,10 @@ pub struct GameState {
     /// Campo/arena (paredes e geometria estática)
     /// NOTA: Serializado junto com o estado para garantir sincronização em multiplayer
     pub field: FieldWalls,
+    
+    /// Estado da câmera (posição, zoom, tracking)
+    #[serde(default)]
+    pub camera: Camera,
     
     /// Configuração do solver de física (carregada do Stadium)
     #[serde(default)]
@@ -134,6 +221,7 @@ impl GameState {
             entities: Vec::new(),
             global_vars: HashMap::new(),
             field,
+            camera: Camera::default(),
             solver_settings: PhysicsSolverSettings::default(),
             next_entity_id: 1,
             next_joint_id: 1,
@@ -472,14 +560,17 @@ pub fn advance_frame(
     state: &mut GameState,
     inputs: &FrameInput,
 ) {
-    advance_frame_with_script(state, inputs, None);
+    advance_frame_with_script(state, inputs, None, None);
 }
 
 /// Versão do advance_frame com script Rhai customizado
+/// 
+/// * `local_player_index` - Índice do jogador local (para câmera client-side). None para modo offline/testes.
 pub fn advance_frame_with_script(
     state: &mut GameState,
     inputs: &FrameInput,
     script: Option<&str>,
+    local_player_index: Option<usize>,
 ) {
     state.tick += 1;
     
@@ -625,7 +716,7 @@ pub fn advance_frame_with_script(
     if let Some(script_to_run) = script {
         use crate::scripting::ScriptEngine;
         if let Ok(mut engine) = ScriptEngine::new() {
-            if let Err(e) = engine.on_tick(state, inputs, script_to_run) {
+            if let Err(e) = engine.on_tick(state, inputs, script_to_run, local_player_index) {
                 #[cfg(target_arch = "wasm32")]
                 web_sys::console::error_1(&format!("Script error: {}", e).into());
                 #[cfg(not(target_arch = "wasm32"))]
@@ -634,7 +725,14 @@ pub fn advance_frame_with_script(
         }
     }
     
-    // 6. Processa command buffer (spawns/despawns pendentes)
+    // 6. Atualiza câmera (tracking se configurado)
+    let field_width = state.field.field_width;
+    let field_height = state.field.field_height;
+    let viewport_width = state.camera.viewport_width;
+    let viewport_height = state.camera.viewport_height;
+    state.camera.update_tracking(&state.entities, field_width, field_height, viewport_width, viewport_height);
+    
+    // 7. Processa command buffer (spawns/despawns pendentes)
     state.process_commands();
 }
 
@@ -659,7 +757,7 @@ pub fn simulate_future_with_script(
     let mut future_state = state.clone();
     
     for _ in 0..frames {
-        advance_frame_with_script(&mut future_state, inputs, script);
+        advance_frame_with_script(&mut future_state, inputs, script, None);
     }
     
     future_state

@@ -152,8 +152,16 @@ async function loadStadium(mapPath = 'default_map.json') {
                 const color = parseColorToRGBA(p2.color);
                 const c_group = p2.c_group ?? (1 << p2.id);
                 const c_mask = p2.c_mask ?? 0xFFFFFFFF;
+                
+                // Pega configurações de física do player
+                const playerConfig = currentMapConfig.player || {};
+                const acceleration = playerConfig.acceleration ?? 0.1;
+                const max_speed = playerConfig.max_speed ?? 5.0;
+                const damping = playerConfig.damping ?? 0.96;
+                
                 game.set_peer_spawn_config(
-                    p2.id, p2.x, p2.y, p2.radius, p2.mass, color, p2.controller_id, c_group, c_mask
+                    p2.id, p2.x, p2.y, p2.radius, p2.mass, color, p2.controller_id, 
+                    c_group, c_mask, acceleration, max_speed, damping
                 );
             }
         }
@@ -185,7 +193,8 @@ function parseColorToRGBA(hexColor) {
  */
 async function loadGameScript(scriptPath = 'soccer.rhai') {
     try {
-        const response = await fetch(scriptPath);
+        const timestamp = Date.now();
+        const response = await fetch(`${scriptPath}?v=${timestamp}`);
         if (!response.ok) {
             throw new Error(`Failed to fetch ${scriptPath}: ${response.status}`);
         }
@@ -204,7 +213,8 @@ async function loadGameScript(scriptPath = 'soccer.rhai') {
 
 /**
  * Inicializa entidades baseado na configuração do mapa
- * Host cria: entidades definidas no mapa (exceto player2 que é criado via late-join)
+ * Host cria: entidades definidas no mapa (player1 e ball)
+ * Player2 é criado via late-join em modo multiplayer
  */
 function initGameEntities() {
     if (!game || !game.add_entity || !currentMapConfig) return;
@@ -215,14 +225,25 @@ function initGameEntities() {
         return;
     }
     
-    // Cria entidade do host se definida
+    // Cria entidade do player 1 se definida
     if (entities.player1) {
         const p1 = entities.player1;
         const color = parseColorToRGBA(p1.color);
         const c_group = p1.c_group ?? (1 << p1.id);
         const c_mask = p1.c_mask ?? 0xFFFFFFFF;
-        console.log(`Creating player1: c_group=${c_group}, c_mask=${c_mask}`);
+        console.log(`Creating player1: id=${p1.id}, c_group=${c_group}, c_mask=${c_mask}`);
         game.add_entity(p1.id, p1.x, p1.y, p1.radius, p1.mass, color, p1.controller_id, c_group, c_mask);
+        
+        // Aplica configurações de física do jogador do JSON
+        const playerConfig = currentMapConfig.player;
+        if (playerConfig) {
+            const restitution = 0.0; // Jogadores não quicam
+            const damping = playerConfig.damping ?? 0.96;
+            const max_speed = playerConfig.max_speed ?? 5.0;
+            const acceleration = playerConfig.acceleration ?? 0.1;
+            game.set_entity_physics(p1.id, restitution, damping, max_speed, acceleration);
+            console.log(`Player1 physics: damping=${damping}, max_speed=${max_speed}, acceleration=${acceleration}`);
+        }
     }
     
     // Cria bola se definida
@@ -265,6 +286,11 @@ function createGame() {
         try {
             game = new wasm.RustballGame();
             game.set_offline_mode(true);
+            
+            // Define viewport da câmera
+            if (canvas && game.set_camera_viewport) {
+                game.set_camera_viewport(canvas.width, canvas.height);
+            }
             
             // Aplica username inicial
             const usernameInput = document.getElementById('username-input');
@@ -604,7 +630,10 @@ function setupInput() {
         if (e.code >= 'Digit1' && e.code <= 'Digit7') {
             const zoomIndex = parseInt(e.code.charAt(5)) - 1;  // 'Digit1' -> 0, 'Digit7' -> 6
             if (zoomIndex >= 0 && zoomIndex < ZOOM_LEVELS.length) {
-                currentZoom = ZOOM_LEVELS[zoomIndex];
+                const newZoom = ZOOM_LEVELS[zoomIndex];
+                if (game && game.set_camera_zoom) {
+                    game.set_camera_zoom(newZoom);
+                }
             }
             e.preventDefault();
             return;
@@ -1263,7 +1292,12 @@ function captureSnapshot(game) {
     // Extrai dados das entidades genéricas
     const snapshot = {
         tick: state.tick(),
-        entities: []
+        entities: [],
+        camera: {
+            x: state.camera_x(),
+            y: state.camera_y(),
+            zoom: state.camera_zoom()
+        }
     };
     
     // Captura dados de todas as entidades
@@ -1279,6 +1313,7 @@ function captureSnapshot(game) {
             rotation: state.entity_rotation(i),
             shapeType: state.entity_shape_type(i), // 0 = Circle, 1 = Box
             color: state.entity_color(i),
+            borderColor: state.entity_border_color(i),
             controllerId: state.entity_controller_id(i)
         });
     }
@@ -1297,6 +1332,11 @@ function captureSnapshot(game) {
 function resizeCanvas() {
     canvas.width = window.innerWidth;
     canvas.height = window.innerHeight;
+    
+    // Atualiza a viewport da câmera no WASM para cálculo de limites
+    if (game && game.set_camera_viewport) {
+        game.set_camera_viewport(canvas.width, canvas.height);
+    }
 }
 
 /**
@@ -1380,82 +1420,34 @@ function gameLoop(timestamp) {
         ctx.fillStyle = COLORS.field;
         ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-        // Calcula dimensões com zoom
-        // Margem extra além do campo onde jogadores podem ir (área das paredes externas)
-        const PLAYABLE_MARGIN = 60;
+        // === NOVA LÓGICA DE CÂMERA (usando dados do RenderState) ===
         
-        const totalWidth = fieldWidth + goalWidth * 2;
-        const totalHeight = fieldHeight;
+        // Interpola câmera entre estados para suavidade
+        let cameraRenderX, cameraRenderY, cameraRenderZoom;
         
-        // Área total jogável inclui margem além do campo
-        const playableWidth = totalWidth + PLAYABLE_MARGIN * 2;
-        const playableHeight = totalHeight + PLAYABLE_MARGIN * 2;
-        const scaledPlayableWidth = playableWidth * currentZoom;
-        const scaledPlayableHeight = playableHeight * currentZoom;
-        
-        // Obtém posição do jogador LOCAL para a câmera (interpolada)
-        // Encontra a entidade controlada por este cliente pelo controllerId
-        let localPlayerX = fieldWidth / 2;  // Default: centro do campo
-        let localPlayerY = fieldHeight / 2;
-        
-        const localControllerId = game.local_player_index();
-        const currentLocalEntity = currentState.entities.find(e => e.controllerId === localControllerId);
-        const previousLocalEntity = previousState?.entities?.find(e => e.controllerId === localControllerId);
-        
-        if (currentLocalEntity) {
-            const current = currentLocalEntity;
-            const previous = previousLocalEntity || current;
-            localPlayerX = lerp(previous.x, current.x, alpha);
-            localPlayerY = lerp(previous.y, current.y, alpha);
-        }
-        
-        // Calcula se a área jogável com zoom cabe na tela
-        const fitsHorizontally = scaledPlayableWidth <= canvas.width;
-        const fitsVertically = scaledPlayableHeight <= canvas.height;
-        
-        // Calcula offset base para centralizar
-        let offsetX, offsetY;
-        
-        if (fitsHorizontally) {
-            // Campo cabe horizontalmente - centraliza
-            offsetX = (canvas.width - scaledPlayableWidth) / 2 + (goalWidth + PLAYABLE_MARGIN) * currentZoom;
+        if (previousState && previousState.camera && interpolationEnabled) {
+            const effectiveAlpha = Math.pow(alpha, 2) * interpolationAlpha;
+            cameraRenderX = lerp(previousState.camera.x, currentState.camera.x, effectiveAlpha);
+            cameraRenderY = lerp(previousState.camera.y, currentState.camera.y, effectiveAlpha);
+            cameraRenderZoom = lerp(previousState.camera.zoom, currentState.camera.zoom, effectiveAlpha);
         } else {
-            // Campo não cabe - segue o jogador com limites
-            // Ajusta a posição do jogador para incluir o espaço do gol esquerdo e margem
-            const playerPosInTotalArea = (localPlayerX + goalWidth + PLAYABLE_MARGIN) * currentZoom;
-            const targetCameraX = playerPosInTotalArea;
-            cameraX = lerp(cameraX, targetCameraX, CAMERA_SMOOTHING);
-            
-            // Limita a câmera para não mostrar além das bordas da área jogável
-            const minCameraX = canvas.width / 2;
-            const maxCameraX = scaledPlayableWidth - canvas.width / 2;
-            const clampedCameraX = Math.max(minCameraX, Math.min(maxCameraX, cameraX));
-            
-            offsetX = canvas.width / 2 - clampedCameraX + (goalWidth + PLAYABLE_MARGIN) * currentZoom;
+            cameraRenderX = currentState.camera.x;
+            cameraRenderY = currentState.camera.y;
+            cameraRenderZoom = currentState.camera.zoom;
         }
         
-        if (fitsVertically) {
-            // Campo cabe verticalmente - centraliza
-            offsetY = (canvas.height - scaledPlayableHeight) / 2 + PLAYABLE_MARGIN * currentZoom;
-        } else {
-            // Campo não cabe - segue o jogador com limites
-            // Ajusta a posição do jogador para incluir a margem superior
-            const playerPosInTotalArea = (localPlayerY + PLAYABLE_MARGIN) * currentZoom;
-            const targetCameraY = playerPosInTotalArea;
-            cameraY = lerp(cameraY, targetCameraY, CAMERA_SMOOTHING);
-            
-            // Limita a câmera para não mostrar além das bordas da área jogável
-            const minCameraY = canvas.height / 2;
-            const maxCameraY = scaledPlayableHeight - canvas.height / 2;
-            const clampedCameraY = Math.max(minCameraY, Math.min(maxCameraY, cameraY));
-            
-            offsetY = canvas.height / 2 - clampedCameraY + PLAYABLE_MARGIN * currentZoom;
-        }
-
-        // Aplica transformação (translação + escala)
+        // Aplica transformação da câmera
+        // A câmera é centralizada no canvas, depois translada para mostrar o mundo ao redor do ponto focal
         ctx.save();
-        ctx.translate(offsetX, offsetY);
-        ctx.scale(currentZoom, currentZoom);
+        
+        // 1. Move a origem para o centro do canvas
+        ctx.translate(canvas.width / 2, canvas.height / 2);
+        
+        // 2. Aplica zoom
+        ctx.scale(cameraRenderZoom, cameraRenderZoom);
+        
+        // 3. Move para mostrar a posição da câmera no centro
+        ctx.translate(-cameraRenderX, -cameraRenderY);
 
         // Desenha campo
         drawField(fieldWidth, fieldHeight, goalWidth, goalHeight);
@@ -1487,6 +1479,11 @@ function gameLoop(timestamp) {
             // Converte cor u32 RRGGBBAA para hex RGB (extrai os primeiros 24 bits)
             const colorHex = '#' + ((current.color >>> 8) & 0xFFFFFF).toString(16).padStart(6, '0');
             
+            // Converte border_color se existir (0 = sem cor de borda customizada)
+            const borderColorHex = current.borderColor && current.borderColor !== 0
+                ? '#' + ((current.borderColor >>> 8) & 0xFFFFFF).toString(16).padStart(6, '0')
+                : 'rgba(0, 0, 0, 0.3)';
+            
             // Desenha baseado no tipo de forma
             if (current.shapeType === 1) {
                 // === BOX (Retângulo com rotação) ===
@@ -1503,8 +1500,8 @@ function gameLoop(timestamp) {
                 ctx.fillStyle = colorHex;
                 ctx.fill();
                 
-                // Borda escura
-                ctx.strokeStyle = 'rgba(0, 0, 0, 0.3)';
+                // Borda (customizada ou padrão)
+                ctx.strokeStyle = borderColorHex;
                 ctx.lineWidth = 2;
                 ctx.stroke();
                 
@@ -1523,8 +1520,8 @@ function gameLoop(timestamp) {
                     ctx.fillStyle = colorHex;
                     ctx.fill();
                     
-                    // Borda escura
-                    ctx.strokeStyle = 'rgba(0, 0, 0, 0.3)';
+                    // Borda (customizada ou padrão)
+                    ctx.strokeStyle = borderColorHex;
                     ctx.lineWidth = 2;
                     ctx.stroke();
                     
@@ -1544,8 +1541,8 @@ function gameLoop(timestamp) {
                     ctx.fillStyle = colorHex;
                     ctx.fill();
                     
-                    // Borda escura
-                    ctx.strokeStyle = 'rgba(0, 0, 0, 0.3)';
+                    // Borda (customizada ou padrão)
+                    ctx.strokeStyle = borderColorHex;
                     ctx.lineWidth = 2;
                     ctx.stroke();
                 }

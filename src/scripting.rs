@@ -104,8 +104,14 @@ impl ScriptEngine {
     }
 
     /// Executa o script a cada tick do jogo
-    pub fn on_tick(&mut self, state: &mut GameState, inputs: &FrameInput, script: &str) -> Result<(), String> {
-        // Obtém AST cacheado
+    pub fn on_tick(
+        &mut self, 
+        state: &mut GameState, 
+        inputs: &FrameInput, 
+        script: &str,
+        local_player_index: Option<usize>
+    ) -> Result<(), String> {
+        // USA CACHE DO AST - não recompila a cada frame!
         let ast = self.get_or_compile_ast(script)?;
         
         // Buffer de comandos que o script vai preencher
@@ -123,15 +129,52 @@ impl ScriptEngine {
                 bounding_radius: e.bounding_radius(),
                 controller_id: e.controller_id,
                 c_group: e.c_group,
-                c_mask: e.c_mask,
             })
             .collect();
+        
+        // === DESCOBRE IDs REAIS DAS ENTIDADES ===
+        // Player 1 = entidade com controller_id == 0
+        // Player 2 = entidade com controller_id == 1
+        // Bola = primeira entidade SEM controller (ou a menor com c_group & 4 != 0)
+        let player1_id: i64 = entities_snapshot.iter()
+            .find(|e| e.controller_id == Some(0))
+            .map(|e| e.id as i64)
+            .unwrap_or(-1);
+        
+        let player2_id: i64 = entities_snapshot.iter()
+            .find(|e| e.controller_id == Some(1))
+            .map(|e| e.id as i64)
+            .unwrap_or(-1);
+        
+        // Bola: procura entidade sem controller que tenha c_group com bit de bola (4)
+        // Fallback: primeira entidade sem controller
+        let ball_id: i64 = entities_snapshot.iter()
+            .find(|e| e.controller_id.is_none() && (e.c_group & 4) != 0)
+            .or_else(|| entities_snapshot.iter().find(|e| e.controller_id.is_none()))
+            .map(|e| e.id as i64)
+            .unwrap_or(-1);
+        
+        // LOCAL_PLAYER_ID: descoberta do jogador controlável deste cliente
+        // Em modo offline/host: controller_id == 0
+        // Em modo peer: controller_id == 1
+        let local_player_id: i64 = if let Some(index) = local_player_index {
+            entities_snapshot.iter()
+                .find(|e| e.controller_id == Some(index))
+                .map(|e| e.id as i64)
+                .unwrap_or(-1)
+        } else {
+            // Fallback: se não especificado, usa player1 (controller 0)
+            player1_id
+        };
         
         let global_vars = state.global_vars.clone();
         let field_width = state.field.field_width;
         let field_height = state.field.field_height;
-        let inputs_copy = *inputs;
         let current_tick = state.tick;
+        
+        // Inputs como i64 para compatibilidade com operações bitwise no Rhai
+        let input_0: i64 = inputs.get_input(0).0 as i64;
+        let input_1: i64 = inputs.get_input(1).0 as i64;
         
         // Gerador de IDs thread-safe para spawns durante o script
         let next_entity_id = Arc::new(Mutex::new(state.next_entity_id));
@@ -139,18 +182,36 @@ impl ScriptEngine {
         
         // === REGISTRA A API DO JOGO (dinâmica por frame) ===
         
-        // Constantes
+        // IMPORTANTE: Usar push() em vez de push_constant() para que o AST
+        // cacheado releia os valores do scope a cada execução!
         let mut scope = Scope::new();
-        scope.push_constant("BTN_UP", GameInput::UP as i64);
-        scope.push_constant("BTN_DOWN", GameInput::DOWN as i64);
-        scope.push_constant("BTN_LEFT", GameInput::LEFT as i64);
-        scope.push_constant("BTN_RIGHT", GameInput::RIGHT as i64);
-        scope.push_constant("BTN_1", GameInput::BTN_1 as i64);
-        scope.push_constant("BTN_2", GameInput::BTN_2 as i64);
-        scope.push_constant("BTN_3", GameInput::BTN_3 as i64);
-        scope.push_constant("field_width", field_width as f64);
-        scope.push_constant("field_height", field_height as f64);
-        scope.push_constant("tick", current_tick as i64);
+        
+        // Constantes de botões (não mudam entre frames)
+        scope.push("BTN_UP", GameInput::UP as i64);
+        scope.push("BTN_DOWN", GameInput::DOWN as i64);
+        scope.push("BTN_LEFT", GameInput::LEFT as i64);
+        scope.push("BTN_RIGHT", GameInput::RIGHT as i64);
+        scope.push("BTN_1", GameInput::BTN_1 as i64);
+        scope.push("BTN_2", GameInput::BTN_2 as i64);
+        scope.push("BTN_3", GameInput::BTN_3 as i64);
+        
+        // IDs das entidades principais (descobertos dinamicamente)
+        scope.push("PLAYER1_ID", player1_id);
+        scope.push("PLAYER2_ID", player2_id);
+        scope.push("BALL_ID", ball_id);
+        
+        // LOCAL_PLAYER_ID: ID do jogador controlável deste cliente
+        // Permite que cada cliente siga seu próprio jogador em multiplayer
+        scope.push("LOCAL_PLAYER_ID", local_player_id);
+        
+        // Inputs - MUDAM A CADA FRAME!
+        scope.push("INPUT_0", input_0);
+        scope.push("INPUT_1", input_1);
+        
+        // Campos e tick
+        scope.push("field_width", field_width as f64);
+        scope.push("field_height", field_height as f64);
+        scope.push("tick", current_tick as i64);
         
         // entity_exists(id)
         {
@@ -268,16 +329,25 @@ impl ScriptEngine {
         
         // is_button_pressed(controller_id, button)
         // Alias: is_button_down
+        // Usa input_0 e input_1 capturados acima (valores simples, sem Arc)
         {
             self.engine.register_fn("is_button_pressed", move |controller_id: i64, button: i64| -> bool {
-                let input = inputs_copy.get_input(controller_id as usize);
-                (input.0 & (button as u8)) != 0
+                let input = match controller_id {
+                    0 => input_0,
+                    1 => input_1,
+                    _ => 0,
+                };
+                (input & button) != 0
             });
         }
         {
             self.engine.register_fn("is_button_down", move |controller_id: i64, button: i64| -> bool {
-                let input = inputs_copy.get_input(controller_id as usize);
-                (input.0 & (button as u8)) != 0
+                let input = match controller_id {
+                    0 => input_0,
+                    1 => input_1,
+                    _ => 0,
+                };
+                (input & button) != 0
             });
         }
         
@@ -453,6 +523,16 @@ impl ScriptEngine {
             });
         }
         
+        // set_border_color(id, hex_color) - Define a cor da borda da entidade
+        {
+            let cmds = Arc::clone(&commands);
+            self.engine.register_fn("set_border_color", move |id: i64, color: i64| {
+                if let Ok(mut buffer) = cmds.lock() {
+                    buffer.set_border_color.insert(id as u32, color as u32);
+                }
+            });
+        }
+        
         // === SPAWN/DESTROY (BUFFERIZADO) ===
         
         // spawn_entity(type_id, x, y) -> id
@@ -563,6 +643,50 @@ impl ScriptEngine {
             self.engine.register_fn("destroy_joint", move |joint_id: i64| {
                 if let Ok(mut buffer) = cmds.lock() {
                     buffer.joint_destroy_cmds.push(joint_id as u32);
+                }
+            });
+        }
+        
+        // === CÂMERA ===
+        
+        // camera_track(entity_id) - Faz a câmera seguir uma entidade
+        {
+            let cmds = Arc::clone(&commands);
+            self.engine.register_fn("camera_track", move |entity_id: i64| {
+                if let Ok(mut buffer) = cmds.lock() {
+                    buffer.camera_track_id = Some(entity_id as i32);
+                }
+            });
+        }
+        
+        // camera_set_pos(x, y) - Define posição estática da câmera
+        {
+            let cmds = Arc::clone(&commands);
+            self.engine.register_fn("camera_set_pos", move |x: f64, y: f64| {
+                if let Ok(mut buffer) = cmds.lock() {
+                    buffer.camera_pos = Some(Vec2::new(x as f32, y as f32));
+                    // Desabilita tracking ao definir posição manualmente
+                    buffer.camera_track_id = Some(-1);
+                }
+            });
+        }
+        
+        // camera_set_zoom(scale) - Define o nível de zoom
+        {
+            let cmds = Arc::clone(&commands);
+            self.engine.register_fn("camera_set_zoom", move |scale: f64| {
+                if let Ok(mut buffer) = cmds.lock() {
+                    buffer.camera_zoom = Some(scale as f32);
+                }
+            });
+        }
+        
+        // camera_set_smoothing(smoothness) - Define a suavização do movimento da câmera
+        {
+            let cmds = Arc::clone(&commands);
+            self.engine.register_fn("camera_set_smoothing", move |smoothness: f64| {
+                if let Ok(mut buffer) = cmds.lock() {
+                    buffer.camera_smoothing = Some(smoothness as f32);
                 }
             });
         }
@@ -734,6 +858,31 @@ impl ScriptEngine {
             }
         }
         
+        for (id, border_color) in &final_commands.set_border_color {
+            if let Some(entity) = state.entities.iter_mut().find(|e| e.id == *id) {
+                entity.border_color = Some(*border_color);
+            }
+        }
+        
+        // --- Comandos de câmera ---
+        
+        if let Some(target_id) = final_commands.camera_track_id {
+            state.camera.target_id = target_id;
+        }
+        
+        if let Some(pos) = final_commands.camera_pos {
+            state.camera.x = pos.x;
+            state.camera.y = pos.y;
+        }
+        
+        if let Some(zoom) = final_commands.camera_zoom {
+            state.camera.zoom = zoom.max(0.1).min(10.0); // Limita zoom entre 0.1x e 10x
+        }
+        
+        if let Some(smoothing) = final_commands.camera_smoothing {
+            state.camera.smoothing = smoothing.max(0.0).min(1.0); // Limita entre 0 (instantâneo) e 1 (muito suave)
+        }
+        
         // --- Comandos bufferizados (via Command Buffer do GameState) ---
         
         // Spawns de entidades
@@ -777,6 +926,13 @@ struct ScriptCommands {
     set_restitution: std::collections::HashMap<u32, f32>,
     set_damping: std::collections::HashMap<u32, f32>,
     set_color: std::collections::HashMap<u32, u32>,
+    set_border_color: std::collections::HashMap<u32, u32>,
+    
+    // === COMANDOS DE CÂMERA ===
+    camera_track_id: Option<i32>,
+    camera_pos: Option<Vec2>,
+    camera_zoom: Option<f32>,
+    camera_smoothing: Option<f32>,
     
     // === COMANDOS BUFFERIZADOS (processados no final do frame via Command Buffer) ===
     /// Entidades para spawn (já com ID reservado)
@@ -803,7 +959,6 @@ struct EntitySnapshot {
     bounding_radius: f32,
     controller_id: Option<usize>,
     c_group: u32,
-    c_mask: u32,
 }
 
 #[cfg(test)]
@@ -827,7 +982,7 @@ mod tests {
             set_global("test", 42.0);
         "#;
         
-        let result = engine.on_tick(&mut state, &inputs, script);
+        let result = engine.on_tick(&mut state, &inputs, script, None);
         assert!(result.is_ok(), "Script failed: {:?}", result);
         
         let test_val = state.global_vars.get("test").copied().unwrap_or(0.0);
@@ -845,7 +1000,7 @@ mod tests {
             set_global("distance_result", dist);
         "#;
         
-        engine.on_tick(&mut state, &inputs, script).unwrap();
+        engine.on_tick(&mut state, &inputs, script, None).unwrap();
         
         let dist = state.global_vars.get("distance_result").copied().unwrap_or(0.0);
         assert!((dist - 5.0).abs() < 0.01);
@@ -863,7 +1018,7 @@ mod tests {
         "#;
         
         // Executa o script
-        engine.on_tick(&mut state, &inputs, script).unwrap();
+        engine.on_tick(&mut state, &inputs, script, None).unwrap();
         
         // Entidade ainda não está no state (buffered)
         assert_eq!(state.entities.len(), 0);
@@ -899,7 +1054,7 @@ mod tests {
             destroy_entity(42);
         "#;
         
-        engine.on_tick(&mut state, &inputs, script).unwrap();
+        engine.on_tick(&mut state, &inputs, script, None).unwrap();
         
         // Ainda existe (buffered)
         assert_eq!(state.entities.len(), 1);
@@ -925,7 +1080,7 @@ mod tests {
             set_rotation(1, 1.57);  // ~90 graus
         "#;
         
-        engine.on_tick(&mut state, &inputs, script).unwrap();
+        engine.on_tick(&mut state, &inputs, script, None).unwrap();
         
         // Rotação aplicada imediatamente
         assert!((state.entities[0].rotation - 1.57).abs() < 0.01);
@@ -952,7 +1107,7 @@ mod tests {
             }
         "#;
         
-        engine.on_tick(&mut state, &inputs, script).unwrap();
+        engine.on_tick(&mut state, &inputs, script, None).unwrap();
         
         let hit = state.global_vars.get("hit").copied().unwrap_or(0.0);
         assert_eq!(hit, 1.0);
@@ -982,7 +1137,7 @@ mod tests {
             set_global("joint_id", joint_id);
         "#;
         
-        engine.on_tick(&mut state, &inputs, script).unwrap();
+        engine.on_tick(&mut state, &inputs, script, None).unwrap();
         
         // Joint buffered
         assert_eq!(state.joints.len(), 0);
@@ -1014,7 +1169,7 @@ mod tests {
             set_global("count", entities.len());
         "#;
         
-        engine.on_tick(&mut state, &inputs, script).unwrap();
+        engine.on_tick(&mut state, &inputs, script, None).unwrap();
         
         let count = state.global_vars.get("count").copied().unwrap_or(0.0);
         assert_eq!(count, 3.0);
@@ -1038,7 +1193,7 @@ mod tests {
             set_global("found_count", found.len());
         "#;
         
-        engine.on_tick(&mut state, &inputs, script).unwrap();
+        engine.on_tick(&mut state, &inputs, script, None).unwrap();
         
         // Deve encontrar entidades 1 e 2, mas não 3 (muito longe)
         let found_count = state.global_vars.get("found_count").copied().unwrap_or(0.0);

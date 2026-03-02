@@ -6,6 +6,24 @@ Esta documentação define os métodos que devem ser expostos para o ambiente Rh
 
 ---
 
+## 0. 🎮 Constantes Injetadas Automaticamente
+
+O engine injeta automaticamente algumas constantes no escopo do script para facilitar o acesso a entidades específicas:
+
+| Constante          | Descrição                                                                                                                                           |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LOCAL_PLAYER_ID`  | ID da entidade controlada pelo cliente atual. Em multiplayer, cada cliente vê seu próprio jogador. Use para câmera: `camera_track(LOCAL_PLAYER_ID)` |
+| `PLAYER1_ID`       | ID do jogador host (controller 0). Sempre o mesmo para todos os clientes.                                                                           |
+| `PLAYER2_ID`       | ID do segundo jogador (controller 1). `-1` se não houver segundo jogador.                                                                           |
+| `BALL_ID`          | ID da bola do jogo (específico do modo soccer). `-1` se não houver.                                                                                 |
+| `INPUT_0`          | Estado dos inputs do controller 0 (bitfield).                                                                                                        |
+| `INPUT_1`          | Estado dos inputs do controller 1 (bitfield).                                                                                                        |
+| `BTN_1`, `BTN_2`... | Máscaras de bits para verificar botões pressionados.                                                                                                |
+
+> **Importante:** Use `LOCAL_PLAYER_ID` para funcionalidades específicas de cada cliente (como câmera), e `PLAYER1_ID`/`PLAYER2_ID` para lógica de jogo determinística.
+
+---
+
 ## 1. 🏗️ Gerenciamento de Entidades (Spawn & Lifecycle)
 
 Permite a criação e destruição dinâmica de objetos durante a partida. Essencial para tiros, drops de itens e construção.
@@ -133,8 +151,10 @@ Variáveis compartilhadas e interface.
 | `get_global(key)`                          | Lê valor.                                             |
 | `draw_ui_text(x, y, text, color, size)`    | Envia comando para desenhar texto na tela do cliente. |
 | `draw_ui_bar(x, y, w, h, fill_pct, color)` | Envia comando para desenhar barra de vida/mana.       |
-| `camera_track(entity_id)`                  | Faz a câmera seguir esta entidade.                    |
-| `camera_set_zoom(scale)`                   | Define o zoom da câmera.                              |
+| `camera_track(entity_id)`                  | Faz a câmera seguir esta entidade automaticamente.    |
+| `camera_set_pos(x, y)`                     | Define posição estática da câmera (desativa tracking). |
+| `camera_set_zoom(scale)`                   | Define o zoom da câmera (1.0 = padrão, 2.0 = 2x).     |
+| `camera_set_smoothing(speed)`              | Define velocidade do follow (0.0-1.0): 0.0 = congelada, 0.1 = suave, 0.3 = responsiva, 1.0 = instantânea. |
 
 ---
 

@@ -148,6 +148,7 @@ fn project_vertices(vertices: &[Vec2], axis: Vec2) -> (f32, f32) {
 
 /// Projeta um círculo em um eixo e retorna (min, max).
 #[inline]
+#[allow(dead_code)]
 fn project_circle(center: Vec2, radius: f32, axis: Vec2) -> (f32, f32) {
     let center_proj = center.dot(axis);
     (center_proj - radius, center_proj + radius)
