@@ -1,5 +1,5 @@
 /**
- * Rustball - Game Renderer and Input Handler
+ * Vector Flow - Generic Game Client
  * 
  * Este módulo gerencia:
  * - Carregamento do WASM
@@ -60,46 +60,40 @@ let workerTickAccumulator = 0;
 let isTabVisible = true;
 let backgroundFallbackInterval = null;
 
-// Feedback visual de chute (renderização apenas, não afeta física)
-let kickPressTimestamp = 0;
-const KICK_INDICATOR_MIN_DURATION = 100; // ms - tempo mínimo que o círculo de chute aparece
-let wasKickPressed = false; // para detectar borda de subida do input de chute
+// Feedback visual de ação primária (renderização apenas, não afeta física)
+let actionPressTimestamp = 0;
+const ACTION_INDICATOR_MIN_DURATION = 100; // ms - tempo mínimo que o indicador de ação aparece
+let wasActionPressed = false; // para detectar borda de subida do input de ação
 
 // Constantes de input (serão definidas pelo WASM)
 let INPUT_UP = 1;
 let INPUT_DOWN = 2;
 let INPUT_LEFT = 4;
 let INPUT_RIGHT = 8;
-let INPUT_KICK = 16;
+let INPUT_ACTION = 16;
 
 // Dados visuais do Stadium (carregados dinamicamente)
 let stadiumVisuals = null;
 
 // Cores padrão (serão sobrescritas pelo Stadium)
 let COLORS = {
-    field: '#2d5a27',
-    fieldLines: 'rgba(255, 255, 255, 0.2)',
-    playerRed: '#e74c3c',
-    playerRedOutline: '#c0392b',
-    playerBlue: '#3498db',
-    playerBlueOutline: '#2980b9',
-    ball: '#ffffff',
-    ballOutline: '#bdc3c7',
+    background: '#2d5a27',
+    backgroundLines: 'rgba(255, 255, 255, 0.2)',
+    actionIndicator: 'rgba(255, 255, 255, 0.7)',
     goal: '#ffffff',
     goalNet: 'rgba(255, 255, 255, 0.3)',
-    kickCircle: 'rgba(255, 255, 255, 0.7)',
 };
 
 // Sistema de zoom e câmera
 let currentZoom = 1.4;  // Nível de zoom atual
 const ZOOM_LEVELS = [1, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2];  // Níveis de zoom para teclas 1-7
-let cameraX = 0;  // Posição X da câmera (para seguir jogador)
+let cameraX = 0;  // Posição X da câmera (para seguir entidade)
 let cameraY = 0;  // Posição Y da câmera
 const CAMERA_SMOOTHING = 0.03;  // Suavização do movimento da câmera (0-1, menor = mais suave)
 
 // Configurações de interpolação
 let interpolationEnabled = true;  // Se a interpolação está ativada
-let interpolationAlpha = 0.7;  // Multiplicador do alpha de interpolação (0-2)
+let interpolationAlpha = 1.0;  // Multiplicador do alpha de interpolação (0-2, 1.0 = padrão sem lag extra)
 
 /**
  * Inicializa o módulo WASM
@@ -116,7 +110,7 @@ async function initWasm() {
         INPUT_DOWN = wasm.input_down();
         INPUT_LEFT = wasm.input_left();
         INPUT_RIGHT = wasm.input_right();
-        INPUT_KICK = wasm.input_btn1();  // BTN_1 para compatibilidade
+        INPUT_ACTION = wasm.input_btn1();  // BTN_1 para ação primária
         
         return true;
     } catch (e) {
@@ -154,8 +148,7 @@ async function loadStadium(mapPath = 'default_map.json') {
             
             // Atualiza cores baseadas no stadium
             if (stadiumVisuals) {
-                COLORS.field = stadiumVisuals.bg_color || COLORS.field;
-                COLORS.ball = stadiumVisuals.ball_color || COLORS.ball;
+                COLORS.background = stadiumVisuals.bg_color || COLORS.background;
             }
             
             // Configura spawn de peer se definido no mapa
@@ -202,8 +195,13 @@ function parseColorToRGBA(hexColor) {
 
 /**
  * Carrega um script de lógica de jogo (Rhai) e envia para o WASM
+ * @param {string} scriptPath - Caminho para o script Rhai
  */
-async function loadGameScript(scriptPath = 'soccer.rhai') {
+async function loadGameScript(scriptPath) {
+    if (!scriptPath) {
+        console.warn('⚠️ No game script path provided');
+        return false;
+    }
     try {
         const timestamp = Date.now();
         const response = await fetch(`${scriptPath}?v=${timestamp}`);
@@ -225,8 +223,8 @@ async function loadGameScript(scriptPath = 'soccer.rhai') {
 
 /**
  * Inicializa entidades baseado na configuração do mapa
- * Host cria: entidades definidas no mapa (player1 e ball)
- * Player2 é criado via late-join em modo multiplayer
+ * Cria entidades definidas no JSON (ex: player1, player2, ball, etc.)
+ * Entidades adicionais podem ser criadas via late-join em multiplayer
  */
 function initGameEntities() {
     if (!game || !game.add_entity || !currentMapConfig) return;
@@ -750,9 +748,9 @@ function setupInput() {
         'ArrowDown': INPUT_DOWN,
         'ArrowLeft': INPUT_LEFT,
         'ArrowRight': INPUT_RIGHT,
-        // Kick
-        'Space': INPUT_KICK,
-        'KeyX': INPUT_KICK,
+        // Primary action
+        'Space': INPUT_ACTION,
+        'KeyX': INPUT_ACTION,
     };
 
     window.addEventListener('keydown', (e) => {
@@ -783,9 +781,9 @@ function setupInput() {
         }
         
         if (keyMap[e.code]) {
-            // Detecta borda de subida da tecla de chute para feedback visual
-            if ((keyMap[e.code] & INPUT_KICK) && !(inputState & INPUT_KICK)) {
-                kickPressTimestamp = performance.now();
+            // Detecta borda de subida da tecla de ação para feedback visual
+            if ((keyMap[e.code] & INPUT_ACTION) && !(inputState & INPUT_ACTION)) {
+                actionPressTimestamp = performance.now();
             }
             inputState |= keyMap[e.code];
             e.preventDefault();
@@ -1132,15 +1130,15 @@ function drawField(fieldWidth, fieldHeight, goalWidth, goalHeight) {
             drawStadiumShape(shape);
         }
     } else {
-        // Fallback: linhas padrão do campo
-        drawDefaultFieldLines(fieldWidth, fieldHeight);
+        // Fallback: linhas padrão do background
+        drawDefaultBackgroundLines(fieldWidth, fieldHeight);
     }
 
     // Gols (desenhados antes dos círculos)
     drawGoals(fieldWidth, fieldHeight, goalWidth, goalHeight);
 
     // Bordas do campo (desenhadas antes dos círculos)
-    ctx.strokeStyle = COLORS.fieldLines;
+    ctx.strokeStyle = COLORS.backgroundLines;
     ctx.lineWidth = 3;
     ctx.strokeRect(0, 0, fieldWidth, fieldHeight);
     
@@ -1160,7 +1158,7 @@ function drawStadiumShape(shape) {
     ctx.save();
     
     const color = shape.color || null;
-    const borderColor = shape.border_color || COLORS.fieldLines;
+    const borderColor = shape.border_color || COLORS.backgroundLines;
     const borderWidth = shape.border_width || 2;
     
     ctx.strokeStyle = borderColor;
@@ -1252,10 +1250,10 @@ function drawStadiumShape(shape) {
 }
 
 /**
- * Desenha linhas padrão do campo (fallback)
+ * Desenha linhas padrão do background (fallback)
  */
-function drawDefaultFieldLines(fieldWidth, fieldHeight) {
-    ctx.strokeStyle = COLORS.fieldLines;
+function drawDefaultBackgroundLines(fieldWidth, fieldHeight) {
+    ctx.strokeStyle = COLORS.backgroundLines;
     ctx.lineWidth = 2;
 
     // Linha central
@@ -1270,7 +1268,7 @@ function drawDefaultFieldLines(fieldWidth, fieldHeight) {
     ctx.stroke();
 
     // Ponto central
-    ctx.fillStyle = COLORS.fieldLines;
+    ctx.fillStyle = COLORS.backgroundLines;
     ctx.beginPath();
     ctx.arc(fieldWidth / 2, fieldHeight / 2, 5, 0, Math.PI * 2);
     ctx.fill();
@@ -1380,6 +1378,23 @@ function drawBall(x, y, radius) {
     // Outline
     ctx.strokeStyle = '#000000';
     ctx.lineWidth = 2;
+    ctx.stroke();
+}
+
+/**
+ * Desenha um anel indicador semi-transparente ao redor do jogador local
+ * @param {number} x - Posição X
+ * @param {number} y - Posição Y
+ * @param {number} radius - Raio da entidade
+ */
+function drawLocalPlayerIndicator(x, y, radius) {
+    const ringRadius = radius + 8;
+    const ringWidth = 3;
+    
+    ctx.beginPath();
+    ctx.arc(x, y, ringRadius, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
+    ctx.lineWidth = ringWidth;
     ctx.stroke();
 }
 
@@ -1548,13 +1563,12 @@ function gameLoop(timestamp) {
         const fieldHeight = game.field_height();
         const goalWidth = stadiumVisuals?.goal_width || 10;
         const goalHeight = stadiumVisuals?.goal_height || 140;
-        const kickRadius = currentState.kick_radius;
 
         // Limpa tela inteira
         ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-        // Preenche tela inteira com a cor da grama
-        ctx.fillStyle = COLORS.field;
+        // Preenche tela inteira com a cor de fundo
+        ctx.fillStyle = COLORS.background;
         ctx.fillRect(0, 0, canvas.width, canvas.height);
 
         // === NOVA LÓGICA DE CÂMERA (usando dados do RenderState) ===
@@ -1563,7 +1577,7 @@ function gameLoop(timestamp) {
         let cameraRenderX, cameraRenderY, cameraRenderZoom;
         
         if (previousState && previousState.camera && interpolationEnabled) {
-            const effectiveAlpha = Math.pow(alpha, 2) * interpolationAlpha;
+            const effectiveAlpha = alpha * interpolationAlpha;
             cameraRenderX = lerp(previousState.camera.x, currentState.camera.x, effectiveAlpha);
             cameraRenderY = lerp(previousState.camera.y, currentState.camera.y, effectiveAlpha);
             cameraRenderZoom = lerp(previousState.camera.zoom, currentState.camera.zoom, effectiveAlpha);
@@ -1589,7 +1603,31 @@ function gameLoop(timestamp) {
         // Desenha campo
         drawField(fieldWidth, fieldHeight, goalWidth, goalHeight);
 
-        // Desenha todas as entidades com interpolação
+        // === PASSADA 1: Desenha indicadores (anéis) por baixo das entidades ===
+        const localPlayerIndex = game.local_player_index ? game.local_player_index() : 0;
+        for (let i = 0; i < currentState.entities.length; i++) {
+            const current = currentState.entities[i];
+            if (current.controllerId === localPlayerIndex) {
+                const previous = (previousState && previousState.entities && previousState.entities[i]) 
+                    ? previousState.entities[i] 
+                    : current;
+                
+                let renderX, renderY;
+                if (interpolationEnabled) {
+                    const effectiveAlpha = alpha * interpolationAlpha;
+                    renderX = lerp(previous.x, current.x, effectiveAlpha);
+                    renderY = lerp(previous.y, current.y, effectiveAlpha);
+                } else {
+                    renderX = current.x;
+                    renderY = current.y;
+                }
+                
+                drawLocalPlayerIndicator(renderX, renderY, current.radius);
+                break; // Só há um jogador local
+            }
+        }
+
+        // === PASSADA 2: Desenha todas as entidades ===
         for (let i = 0; i < currentState.entities.length; i++) {
             const current = currentState.entities[i];
             const previous = (previousState && previousState.entities && previousState.entities[i]) 
@@ -1600,8 +1638,8 @@ function gameLoop(timestamp) {
             let renderX, renderY, renderRotation;
             
             if (interpolationEnabled) {
-                // Aplica interpolação configurável
-                const effectiveAlpha = Math.pow(alpha, 2) * interpolationAlpha;
+                // Aplica interpolação configurável (linear padrão)
+                const effectiveAlpha = alpha * interpolationAlpha;
                 renderX = lerp(previous.x, current.x, effectiveAlpha);
                 renderY = lerp(previous.y, current.y, effectiveAlpha);
                 // Interpola rotação (cuidado com wrap-around de ângulos)

@@ -586,7 +586,22 @@ pub fn advance_frame_with_script(
         }
     }
     
-    // 2. Calcula sub-steps necessários por entidade (evita sqrt usando length_squared)
+    // 2. Executa hooks de scripting (regras do jogo customizadas)
+    // Executar antes da física reduz o input lag de comandos do script
+    // (ex: apply_impulse/set_vel) para o mesmo frame.
+    if let Some(script_to_run) = script {
+        use crate::scripting::ScriptEngine;
+        if let Ok(mut engine) = ScriptEngine::new() {
+            if let Err(e) = engine.on_tick(state, inputs, script_to_run, local_player_index) {
+                #[cfg(target_arch = "wasm32")]
+                web_sys::console::error_1(&format!("Script error: {}", e).into());
+                #[cfg(not(target_arch = "wasm32"))]
+                eprintln!("Script error: {}", e);
+            }
+        }
+    }
+    
+    // 3. Calcula sub-steps necessários por entidade (evita sqrt usando length_squared)
     // Armazena em array fixo para evitar alocação
     let mut entity_substeps: [u8; 64] = [1; 64]; // Suporta até 64 entidades
     let mut global_max_substeps: usize = 1;
@@ -611,7 +626,7 @@ pub fn advance_frame_with_script(
         }
     }
     
-    // 3. Integra física com sub-stepping adaptativo
+    // 4. Integra física com sub-stepping adaptativo
     for substep in 0..global_max_substeps {
         // Integra posição de cada entidade (dividido pelos seus sub-steps individuais)
         for (i, entity) in state.entities.iter_mut().enumerate() {
@@ -707,22 +722,9 @@ pub fn advance_frame_with_script(
         resolve_joints(state);
     }
     
-    // 4. Aplica damping (uma vez por frame, após toda integração)
+    // 5. Aplica damping (uma vez por frame, após toda integração)
     for entity in state.entities.iter_mut() {
         entity.vel *= entity.damping;
-    }
-    
-    // 5. Executa hooks de scripting (regras do jogo customizadas)
-    if let Some(script_to_run) = script {
-        use crate::scripting::ScriptEngine;
-        if let Ok(mut engine) = ScriptEngine::new() {
-            if let Err(e) = engine.on_tick(state, inputs, script_to_run, local_player_index) {
-                #[cfg(target_arch = "wasm32")]
-                web_sys::console::error_1(&format!("Script error: {}", e).into());
-                #[cfg(not(target_arch = "wasm32"))]
-                eprintln!("Script error: {}", e);
-            }
-        }
     }
     
     // 6. Atualiza câmera (tracking se configurado)

@@ -72,8 +72,7 @@
     "max_speed": 5.0,
     "damping": 0.96,
     "kick_strength": 5.0,
-    "kick_radius": 28.0,
-    "kick_speed_factor": 0.917
+    "kick_radius": 28.0
   },
 
   "traits": {

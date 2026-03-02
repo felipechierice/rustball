@@ -84,7 +84,51 @@ if match_state == 1.0 {
 let p1_kicked = get_global("p1_kicked");
 let p2_kicked = get_global("p2_kicked");
 
-// Resetar flag ao soltar botão
+// ==========================================
+// LIMITAÇÃO DE VELOCIDADE AO SEGURAR CHUTE
+// (Mecânica Haxball: velocidade máxima é limitada enquanto segura o botão)
+// ==========================================
+// Velocidade máxima de equilíbrio (calculada: accel 0.11 / (1 - damping 0.96) = 2.75)
+let NORMAL_MAX_SPEED = 2.75;
+// Fator de redução de velocidade ao segurar chute (0.5 = metade da velocidade máxima)
+let KICK_SPEED_FACTOR = 0.917;
+// Velocidade máxima permitida enquanto segura o botão de chute
+let KICK_MAX_SPEED = NORMAL_MAX_SPEED * KICK_SPEED_FACTOR;
+let KICK_MAX_SPEED_SQ = KICK_MAX_SPEED * KICK_MAX_SPEED;
+
+// Player 1: Limita velocidade continuamente enquanto segura o botão
+if p1_btn {
+    let p1_vel = get_vel(PLAYER1_ID);
+    if p1_vel != () {
+        let speed_sq = p1_vel.x * p1_vel.x + p1_vel.y * p1_vel.y;
+        // Se velocidade excede o limite, reduz instantaneamente para o máximo permitido
+        if speed_sq > KICK_MAX_SPEED_SQ {
+            let speed = distance(0.0, 0.0, p1_vel.x, p1_vel.y);
+            if speed > 0.001 {
+                let scale = KICK_MAX_SPEED / speed;
+                set_vel(PLAYER1_ID, p1_vel.x * scale, p1_vel.y * scale);
+            }
+        }
+    }
+}
+
+// Player 2: Limita velocidade continuamente enquanto segura o botão
+if has_p2 && p2_btn {
+    let p2_vel = get_vel(PLAYER2_ID);
+    if p2_vel != () {
+        let speed_sq = p2_vel.x * p2_vel.x + p2_vel.y * p2_vel.y;
+        // Se velocidade excede o limite, reduz instantaneamente para o máximo permitido
+        if speed_sq > KICK_MAX_SPEED_SQ {
+            let speed = distance(0.0, 0.0, p2_vel.x, p2_vel.y);
+            if speed > 0.001 {
+                let scale = KICK_MAX_SPEED / speed;
+                set_vel(PLAYER2_ID, p2_vel.x * scale, p2_vel.y * scale);
+            }
+        }
+    }
+}
+
+// Resetar flag de chute ao soltar botão
 if !p1_btn { p1_kicked = 0.0; set_global("p1_kicked", 0.0); }
 if !p2_btn { p2_kicked = 0.0; set_global("p2_kicked", 0.0); }
 
@@ -128,7 +172,7 @@ if has_p2 && p2_pos != () && ball_pos != () {
 // ==========================================
 // VISUAIS (Feedback de Chute)
 // ==========================================
-// Cores da bola (aplicadas no JSON e game.js, não precisam ser re-aplicadas aqui)
+// Cores da bola (aplicadas no JSON e client.js, não precisam ser re-aplicadas aqui)
 // set_color(BALL_ID, COLOR_BALL);
 // set_border_color(BALL_ID, COLOR_BALL_BORDER);
 
