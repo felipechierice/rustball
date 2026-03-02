@@ -263,6 +263,13 @@ function initGameEntities() {
             const max_speed = ballConfig.max_speed ?? 15.0;
             game.set_entity_physics(ball.id, restitution, damping, max_speed, 0.0);
             console.log(`Ball physics: restitution=${restitution}, damping=${damping}, max_speed=${max_speed}`);
+            
+            // Aplica cor da borda da bola se definida
+            if (ballConfig.border_color) {
+                const borderColor = parseColorToRGBA(ballConfig.border_color);
+                game.set_entity_border_color(ball.id, borderColor);
+                console.log(`Ball border color: ${ballConfig.border_color}`);
+            }
         }
     }
     

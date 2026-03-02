@@ -248,6 +248,14 @@ impl RustballGame {
         }
     }
     
+    /// Define a cor da borda de uma entidade específica
+    #[wasm_bindgen]
+    pub fn set_entity_border_color(&mut self, id: u32, border_color: u32) {
+        if let Some(entity) = self.game_state.entities.iter_mut().find(|e| e.id == id) {
+            entity.border_color = Some(border_color);
+        }
+    }
+    
     /// Retorna o número de entidades no jogo
     #[wasm_bindgen]
     pub fn entity_count(&self) -> usize {
