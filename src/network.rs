@@ -15,8 +15,23 @@ use ggrs::{
     Config, GgrsError, GgrsRequest, InputStatus, Message, P2PSession, PlayerHandle, PlayerType,
     SessionBuilder, SessionState,
 };
-use matchbox_socket::{PeerId, WebRtcSocket, WebRtcSocketBuilder, RtcIceServerConfig};
+use matchbox_socket::{
+    ChannelConfig, MultipleChannels, PeerId, WebRtcChannel, WebRtcSocket,
+    WebRtcSocketBuilder, RtcIceServerConfig,
+};
 use uuid::Uuid;
+
+// ============================================================
+// Channel Index Constants
+// ============================================================
+
+/// Channel 0: Unreliable (UDP-like) — exclusive for GGRS input/sync data.
+/// High frequency, low latency, packet loss tolerated.
+const UNRELIABLE_CHANNEL: usize = 0;
+
+/// Channel 1: Reliable (TCP-like) — exclusive for Lobby control messages.
+/// Low frequency, guaranteed delivery, used for LobbyJoin/Ack/Update/GameStart.
+const RELIABLE_CHANNEL: usize = 1;
 
 // Função auxiliar para logging no console do navegador
 fn log(s: &str) {
@@ -63,8 +78,9 @@ const RELAY_MARKER: u8 = 0xFF;
 /// - **Host → Peer (forwarded):** `[0xFF][source_uuid][ggrs_payload]`
 /// - **Direct messages** (host↔peer): no prefix, processed normally.
 pub struct StarSocket {
-    /// The underlying WebRTC socket (SingleChannel)
-    inner: WebRtcSocket,
+    /// The unreliable WebRTC channel (taken from Channel 0).
+    /// Exclusive for GGRS input/sync traffic — low latency, no guaranteed delivery.
+    inner: WebRtcChannel,
     /// Whether this node is the host (central star node)
     is_host: bool,
     /// PeerId of the host (None if we ARE the host)
@@ -74,10 +90,10 @@ pub struct StarSocket {
 impl StarSocket {
     /// Creates a StarSocket for the host node.
     /// The host relays messages between peers that aren't directly connected.
-    pub fn new_host(socket: WebRtcSocket) -> Self {
-        log("[STAR] Created host StarSocket (relay node)");
+    pub fn new_host(channel: WebRtcChannel) -> Self {
+        log("[STAR] Created host StarSocket (relay node) on unreliable channel");
         Self {
-            inner: socket,
+            inner: channel,
             is_host: true,
             host_peer_id: None,
         }
@@ -85,10 +101,10 @@ impl StarSocket {
 
     /// Creates a StarSocket for a peer node.
     /// The peer routes all non-host messages through the host.
-    pub fn new_peer(socket: WebRtcSocket, host_peer_id: PeerId) -> Self {
-        log(&format!("[STAR] Created peer StarSocket (relay via host {:?})", host_peer_id));
+    pub fn new_peer(channel: WebRtcChannel, host_peer_id: PeerId) -> Self {
+        log(&format!("[STAR] Created peer StarSocket (relay via host {:?}) on unreliable channel", host_peer_id));
         Self {
-            inner: socket,
+            inner: channel,
             is_host: false,
             host_peer_id: Some(host_peer_id),
         }
@@ -272,8 +288,8 @@ pub enum LobbyMessageType {
 
 /// Gerenciador de rede com Matchbox
 pub struct NetworkManager {
-    /// Socket WebRTC
-    socket: Option<WebRtcSocket>,
+    /// Socket WebRTC (MultipleChannels: CH0=unreliable/GGRS, CH1=reliable/lobby)
+    socket: Option<WebRtcSocket<MultipleChannels>>,
     
     /// Sessão GGRS P2P
     session: Option<P2PSession<MatchboxGgrsConfig>>,
@@ -458,7 +474,8 @@ impl NetworkManager {
         
         let (socket, loop_fut) = WebRtcSocketBuilder::new(&full_url)
             .ice_server(ice_config)
-            .add_reliable_channel()
+            .add_channel(ChannelConfig::unreliable()) // CH0: GGRS inputs (low latency)
+            .add_channel(ChannelConfig::reliable())   // CH1: Lobby control (guaranteed delivery)
             .build();
         
         wasm_bindgen_futures::spawn_local(async move {
@@ -527,8 +544,8 @@ impl NetworkManager {
 
         match self.state {
             ConnectionState::InLobby => {
-                // Processa mensagens recebidas
-                for (peer_id, message) in socket.receive() {
+                // Processa mensagens recebidas do canal confiável (lobby control)
+                for (peer_id, message) in socket.channel_mut(RELIABLE_CHANNEL).receive() {
                     if message.is_empty() { continue; }
                     
                     match message[0] {
@@ -759,8 +776,8 @@ impl NetworkManager {
         message.push(username_bytes.len() as u8);
         message.extend_from_slice(username_bytes);
         
-        socket.send(message.into_boxed_slice(), *host_peer_id);
-        log(&format!("[LOBBY] Sent join request to host"));
+        socket.channel_mut(RELIABLE_CHANNEL).send(message.into_boxed_slice(), *host_peer_id);
+        log("[LOBBY] Sent join request to host (reliable)");
     }
     
     /// Host: envia LobbyAck (host -> peer)
@@ -777,7 +794,7 @@ impl NetworkManager {
             self.lobby_players.len() as u8,
         ];
         
-        socket.send(message.into_boxed_slice(), peer_id);
+        socket.channel_mut(RELIABLE_CHANNEL).send(message.into_boxed_slice(), peer_id);
     }
     
     /// Host: envia LobbyUpdate para todos os peers
@@ -799,10 +816,10 @@ impl NetworkManager {
         
         let message_box = message.into_boxed_slice();
         
-        // Envia para todos os peers (não para si mesmo)
+        // Envia para todos os peers (não para si mesmo) via canal confiável
         for player in &self.lobby_players {
             if let Some(peer_id) = player.peer_id {
-                socket.send(message_box.clone(), peer_id);
+                socket.channel_mut(RELIABLE_CHANNEL).send(message_box.clone(), peer_id);
             }
         }
     }
@@ -876,13 +893,14 @@ impl NetworkManager {
         
         let message_box = message.into_boxed_slice();
         
+        // GameStart é crítico — enviar via canal confiável
         for player in &self.lobby_players {
             if let Some(peer_id) = player.peer_id {
-                socket.send(message_box.clone(), peer_id);
+                socket.channel_mut(RELIABLE_CHANNEL).send(message_box.clone(), peer_id);
             }
         }
         
-        log(&format!("[LOBBY] Sent GameStart to {} peers", self.lobby_players.len() - 1));
+        log(&format!("[LOBBY] Sent GameStart to {} peers (reliable)", self.lobby_players.len() - 1));
     }
     
     /// Cria entidades para todos os jogadores no lobby
@@ -976,8 +994,13 @@ impl NetworkManager {
 
     /// Inicia a sessão GGRS como HOST (star topology: host é o nó central)
     fn start_session_as_host(&mut self, _peers: Vec<PeerId>) -> Result<(), GgrsError> {
-        let socket = self.socket.take().ok_or(GgrsError::InvalidRequest {
+        let socket = self.socket.as_mut().ok_or(GgrsError::InvalidRequest {
             info: "No socket available".to_string(),
+        })?;
+        
+        // Take the unreliable channel (CH0) for GGRS — socket retains CH1 for lobby
+        let unreliable_ch = socket.take_channel(UNRELIABLE_CHANNEL).map_err(|_| {
+            GgrsError::InvalidRequest { info: "Failed to take unreliable channel".to_string() }
         })?;
 
         let num_players = self.lobby_players.len();
@@ -1005,20 +1028,25 @@ impl NetworkManager {
             }
         }
 
-        // Star topology: host wraps socket to relay messages between peers
-        let star_socket = StarSocket::new_host(socket);
+        // Star topology: host wraps the unreliable channel to relay messages between peers
+        let star_socket = StarSocket::new_host(unreliable_ch);
         let session = builder.start_p2p_session(star_socket)?;
         self.session = Some(session);
 
-        log(&format!("[GGRS] Host started STAR session with {} players", num_players));
+        log(&format!("[GGRS] Host started STAR session with {} players (unreliable CH0)", num_players));
         Ok(())
     }
     
     /// Inicia a sessão GGRS como PEER (star topology: peer roteia via host)
     /// Usa self.lobby_players como fonte da verdade (sincronizado via GameStart)
     fn start_session_as_peer(&mut self, num_players: usize) -> Result<(), GgrsError> {
-        let socket = self.socket.take().ok_or(GgrsError::InvalidRequest {
+        let socket = self.socket.as_mut().ok_or(GgrsError::InvalidRequest {
             info: "No socket available".to_string(),
+        })?;
+        
+        // Take the unreliable channel (CH0) for GGRS — socket retains CH1 for lobby
+        let unreliable_ch = socket.take_channel(UNRELIABLE_CHANNEL).map_err(|_| {
+            GgrsError::InvalidRequest { info: "Failed to take unreliable channel".to_string() }
         })?;
 
         let local_handle = self.local_handle.ok_or(GgrsError::InvalidRequest {
@@ -1061,12 +1089,12 @@ impl NetworkManager {
             }
         }
 
-        // Star topology: peer wraps socket to route non-host messages through host
-        let star_socket = StarSocket::new_peer(socket, host_peer);
+        // Star topology: peer wraps the unreliable channel to route non-host messages through host
+        let star_socket = StarSocket::new_peer(unreliable_ch, host_peer);
         let session = builder.start_p2p_session(star_socket)?;
         self.session = Some(session);
 
-        log(&format!("[GGRS] Peer started STAR session as player {} with {} total players", 
+        log(&format!("[GGRS] Peer started STAR session as player {} with {} total players (unreliable CH0)", 
             local_handle, num_players));
         Ok(())
     }
