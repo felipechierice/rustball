@@ -1283,22 +1283,36 @@ impl NetworkManager {
         self.host_peer_id = None;
     }
     
-    /// Retorna o ping (RTT) em milissegundos para o peer remoto
+    /// Retorna o ping (RTT) médio em milissegundos para todos os peers remotos
     /// Retorna None se não estiver conectado ou se não houver stats disponíveis
     pub fn get_ping(&self) -> Option<u128> {
         let session = self.session.as_ref()?;
+        let local_handle = self.local_handle?;
         
-        // Pega o handle do jogador remoto (o que não somos nós)
-        let remote_handle = if self.is_host { 1 } else { 0 };
+        // Coleta pings de todos os peers remotos
+        let mut pings = Vec::new();
+        let num_players = self.lobby_players.len();
         
-        // Tenta obter network stats do GGRS
-        match session.network_stats(remote_handle) {
-            Ok(stats) => {
+        for handle in 0..num_players {
+            // Pula nosso próprio handle (jogador local)
+            if handle == local_handle {
+                continue;
+            }
+            
+            // Tenta obter network stats do GGRS
+            if let Ok(stats) = session.network_stats(handle) {
                 // O GGRS retorna ping em microssegundos, convertemos para ms
                 let ping_ms = stats.ping / 1000;
-                Some(ping_ms)
-            },
-            Err(_) => None
+                pings.push(ping_ms);
+            }
+        }
+        
+        // Retorna a média dos pings (ou None se não há peers)
+        if pings.is_empty() {
+            None
+        } else {
+            let avg = pings.iter().sum::<u128>() / pings.len() as u128;
+            Some(avg)
         }
     }
     
@@ -1306,18 +1320,35 @@ impl NetworkManager {
     pub fn get_net_stats(&self) -> NetworkStats {
         let mut stats = self.net_stats;
         
-        // Atualiza ping atual
+        // Atualiza ping atual (média de todos os peers)
         if let Some(ping) = self.get_ping() {
             stats.ping_ms = ping as u32;
         }
         
         // Obtém frames preditos do GGRS se disponível
+        // Usa o máximo de local_frames_behind entre todos os peers
         if let Some(session) = &self.session {
-            let remote_handle = if self.is_host { 1 } else { 0 };
-            if let Ok(ggrs_stats) = session.network_stats(remote_handle) {
-                // local_frames_behind é quantos frames estamos atrás do peer
-                // Isso indica o "lag" percebido
-                stats.predicted_frames = ggrs_stats.local_frames_behind as u8;
+            if let Some(local_handle) = self.local_handle {
+                let mut max_frames_behind = 0u8;
+                let num_players = self.lobby_players.len();
+                
+                for handle in 0..num_players {
+                    // Pula nosso próprio handle (jogador local)
+                    if handle == local_handle {
+                        continue;
+                    }
+                    
+                    if let Ok(ggrs_stats) = session.network_stats(handle) {
+                        // local_frames_behind é quantos frames estamos atrás do peer
+                        // Isso indica o "lag" percebido
+                        let frames_behind = ggrs_stats.local_frames_behind as u8;
+                        if frames_behind > max_frames_behind {
+                            max_frames_behind = frames_behind;
+                        }
+                    }
+                }
+                
+                stats.predicted_frames = max_frames_behind;
             }
         }
         

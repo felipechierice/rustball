@@ -1024,7 +1024,22 @@ function setupUI() {
 
     // Botão Entrar em Outra Sala (sai da sala atual e entra em outra)
     document.getElementById('btn-join-room').addEventListener('click', async () => {
-        // Guard: impede cliques duplos durante conexão
+        const roomId = document.getElementById('room-id-input').value.trim();
+        if (!roomId) {
+            updateConnectionStatus('❌ Digite um ID de sala', 'disconnected');
+            return;
+        }
+        
+        await attemptJoinRoom(roomId, 0);
+    });
+    
+    /**
+     * Tenta entrar em uma sala específica com retry em múltiplos servidores
+     * @param {string} roomId - ID da sala para entrar
+     * @param {number} serverIndex - Índice do servidor atual na tentativa
+     */
+    async function attemptJoinRoom(roomId, serverIndex) {
+        // Guard: impede múltiplas chamadas simultâneas
         if (isConnecting) {
             console.warn('[Rustball] Join ignorado: já conectando');
             return;
@@ -1032,12 +1047,6 @@ function setupUI() {
 
         if (!game || !game.connect) {
             updateConnectionStatus('❌ WASM não carregado', 'disconnected');
-            return;
-        }
-
-        const roomId = document.getElementById('room-id-input').value.trim();
-        if (!roomId) {
-            updateConnectionStatus('❌ Digite um ID de sala', 'disconnected');
             return;
         }
 
@@ -1053,7 +1062,7 @@ function setupUI() {
         currentRoomId = roomId;
         document.getElementById('room-id-display').textContent = roomId;
         
-        const server = window.MATCHBOX_SERVERS[currentServerIndex];
+        const server = window.MATCHBOX_SERVERS[serverIndex];
         
         try {
             updateConnectionStatus(`🟡 Conectando (${server.includes('localhost') ? 'local' : 'online'})...`, 'connecting');
@@ -1069,6 +1078,7 @@ function setupUI() {
             lastSuccessfulServer = server;
             lastSuccessfulRoomId = roomId;
             reconnectAttempts = 0;
+            currentServerIndex = serverIndex;
             
             // Inicia polling de rede independente
             startNetworkPolling();
@@ -1078,25 +1088,22 @@ function setupUI() {
             // O lobby join (aceite pelo host) acontece de forma assíncrona via polling.
             // O unlock será feito pelo polling de status ao detectar InLobby/Connected.
         } catch (e) {
+            console.error(`Erro ao conectar no servidor ${serverIndex}:`, e);
             updateConnectionStatus('❌ Erro ao conectar', 'disconnected');
             
             // Tenta próximo servidor
-            if (currentServerIndex < window.MATCHBOX_SERVERS.length - 1) {
-                currentServerIndex++;
-                // Desbloqueia antes de retry recursivo (o retry vai travar de novo)
+            if (serverIndex < window.MATCHBOX_SERVERS.length - 1) {
                 unlockConnectionUI();
-                document.getElementById('btn-join-room').click();
+                await attemptJoinRoom(roomId, serverIndex + 1);
                 return;
             } else {
-                // Fallback: cria nova sala própria
+                // Todos os servidores falharam — reseta índice e mostra erro
                 currentServerIndex = 0;
-                // Desbloqueia antes de chamar autoCreateRoom (ela vai travar de novo)
+                updateConnectionStatus(`❌ Não foi possível conectar à sala "${roomId}". Todos servidores falharam. Tente novamente.`, 'disconnected');
                 unlockConnectionUI();
-                await autoCreateRoom();
-                return;
             }
         }
-    });
+    }
 
     // Botão Copiar Room ID
     document.getElementById('btn-copy-room').addEventListener('click', async () => {
@@ -1146,7 +1153,10 @@ function setupUI() {
         if (game && game.connection_state && currentRoomId) {
             const state = game.connection_state();
             
-            if (state.includes('Connected') && !state.includes('WaitingForPeer')) {
+            // Estados válidos do enum ConnectionState em network.rs:
+            // Disconnected, Connecting, InLobby, StartingGame, Synchronizing, Connected, Error
+            
+            if (state.includes('Connected')) {
                 updateConnectionStatus('🟢 Conectado! Jogando...', 'connected');
                 hideLobbySection();
                 // Conexão estabelecida — garante que UI esteja desbloqueada
@@ -1161,14 +1171,13 @@ function setupUI() {
                 updateLobbyUI();
                 // Entrou no lobby — desbloqueia UI
                 if (isConnecting) unlockConnectionUI();
-            } else if (state.includes('WaitingForPeer')) {
-                updateConnectionStatus('🟢 Na sala (aguardando jogador 2)', 'connected');
-                // Host está na sala — desbloqueia UI
-                if (isConnecting) unlockConnectionUI();
-            } else if (state.includes('EstablishingP2P')) {
-                updateConnectionStatus('🟡 Estabelecendo conexão P2P...', 'connecting');
+            } else if (state.includes('Connecting')) {
+                updateConnectionStatus('🟡 Conectando...', 'connecting');
             } else if (state.includes('Disconnected')) {
                 // Desconectou — desbloqueia para permitir nova tentativa
+                if (isConnecting) unlockConnectionUI();
+            } else if (state.includes('Error')) {
+                updateConnectionStatus('❌ Erro de conexão', 'disconnected');
                 if (isConnecting) unlockConnectionUI();
             }
         }
