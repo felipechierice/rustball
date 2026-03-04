@@ -265,8 +265,6 @@ pub struct LobbyPlayer {
     pub username: String,
     /// Time atribuído (0 = vermelho, 1 = azul)
     pub team: u8,
-    /// Se está pronto para jogar
-    pub ready: bool,
 }
 
 /// Tipos de mensagem do protocolo de lobby
@@ -282,8 +280,6 @@ pub enum LobbyMessageType {
     LobbyUpdate = 0x04,
     /// Host inicia a partida
     GameStart = 0x05,
-    /// Peer sai do lobby
-    LobbyLeave = 0x06,
 }
 
 /// Gerenciador de rede com Matchbox
@@ -317,9 +313,6 @@ pub struct NetworkManager {
     
     /// Se somos o "host" (player 0) - definido baseado em quem criou a sala
     is_host: bool,
-    
-    /// Se criamos a sala (vs entrar em sala existente)
-    is_room_creator: bool,
     
     /// Jogadores no lobby (incluindo o host local)
     lobby_players: Vec<LobbyPlayer>,
@@ -382,7 +375,6 @@ impl NetworkManager {
             last_inputs: FrameInput::new(),
             error_message: None,
             is_host: false,
-            is_room_creator: false,
             lobby_players: Vec::new(),
             field_width,
             field_height,
@@ -429,7 +421,6 @@ impl NetworkManager {
     /// * `signaling_url` - URL do servidor de sinalização
     /// * `room_id` - ID da sala para matchmaking
     pub async fn create_room(&mut self, signaling_url: &str, room_id: &str) -> Result<(), String> {
-        self.is_room_creator = true;
         self.is_host = true;
         self.local_handle = Some(0); // Host é sempre player 0
         self.connect_internal(signaling_url, room_id).await?;
@@ -444,7 +435,6 @@ impl NetworkManager {
             player_index: 0,
             username: self.local_username.clone(),
             team: 0, // Host começa no time vermelho
-            ready: true,
         });
         
         Ok(())
@@ -456,7 +446,6 @@ impl NetworkManager {
     /// * `signaling_url` - URL do servidor de sinalização
     /// * `room_id` - ID da sala para matchmaking
     pub async fn join_room(&mut self, signaling_url: &str, room_id: &str) -> Result<(), String> {
-        self.is_room_creator = false;
         self.is_host = false;
         self.lobby_players.clear();
         self.lobby_join_sent_at = 0.0; // Reset para nova tentativa de join
@@ -564,22 +553,22 @@ impl NetworkManager {
                     if message.is_empty() { continue; }
                     
                     match message[0] {
-                        0x02 => { // LobbyJoin
+                        msg_type if msg_type == LobbyMessageType::LobbyJoin as u8 => {
                             if self.is_host {
                                 self.handle_lobby_join(peer_id, &message);
                             }
                         }
-                        0x03 => { // LobbyAck
+                        msg_type if msg_type == LobbyMessageType::LobbyAck as u8 => {
                             if !self.is_host {
                                 self.handle_lobby_ack(&message);
                             }
                         }
-                        0x04 => { // LobbyUpdate
+                        msg_type if msg_type == LobbyMessageType::LobbyUpdate as u8 => {
                             if !self.is_host {
                                 self.handle_lobby_update(&message);
                             }
                         }
-                        0x05 => { // GameStart
+                        msg_type if msg_type == LobbyMessageType::GameStart as u8 => {
                             if !self.is_host {
                                 self.handle_game_start(peer_id, &message);
                             }
@@ -659,7 +648,6 @@ impl NetworkManager {
             player_index,
             username: username.clone(),
             team,
-            ready: true,
         });
         
         log(&format!("[LOBBY] Player {} joined: {} (team {})", player_index, username, team));
@@ -686,6 +674,7 @@ impl NetworkManager {
         
         // Agora sim estamos confirmados no lobby do host
         self.state = ConnectionState::InLobby;
+        log(&format!("[LOBBY] ✅ State changed to InLobby (player {}, team {})", player_index, team));
         
         // Reconstrói lista do lobby (será atualizada pelo LobbyUpdate)
         self.lobby_players.clear();
@@ -695,7 +684,6 @@ impl NetworkManager {
                 player_index: i,
                 username: if i == player_index { self.local_username.clone() } else { format!("Player {}", i) },
                 team: (i % 2) as u8,
-                ready: true,
             });
         }
         
@@ -732,7 +720,6 @@ impl NetworkManager {
                 player_index: i,
                 username,
                 team,
-                ready: true,
             });
         }
         
@@ -812,7 +799,7 @@ impl NetworkManager {
         
         let username_bytes = self.local_username.as_bytes();
         let mut message = Vec::with_capacity(2 + username_bytes.len());
-        message.push(0x02); // LobbyJoin
+        message.push(LobbyMessageType::LobbyJoin as u8);
         message.push(username_bytes.len() as u8);
         message.extend_from_slice(username_bytes);
         
@@ -828,7 +815,7 @@ impl NetworkManager {
         };
         
         let message = vec![
-            0x03, // LobbyAck
+            LobbyMessageType::LobbyAck as u8,
             player_index as u8,
             team,
             self.lobby_players.len() as u8,
@@ -844,8 +831,8 @@ impl NetworkManager {
             None => return,
         };
         
-        // Formato: [0x04][num_players:1][for each: username_len:1, username:N, team:1]
-        let mut message = vec![0x04, self.lobby_players.len() as u8];
+        // Formato: [LobbyUpdate][num_players:1][for each: username_len:1, username:N, team:1]
+        let mut message = vec![LobbyMessageType::LobbyUpdate as u8, self.lobby_players.len() as u8];
         
         for player in &self.lobby_players {
             let username_bytes = player.username.as_bytes();
@@ -914,10 +901,10 @@ impl NetworkManager {
             None => return,
         };
         
-        // Formato: [0x05][num_players:1][tick:4][state_len:4][state:...][peer_mappings...]
+        // Formato: [GameStart][num_players:1][tick:4][state_len:4][state:...][peer_mappings...]
         // peer_mappings: para cada player (exceto host): [player_index:1][peer_id:16 bytes UUID]
         let mut message = Vec::with_capacity(10 + state_bytes.len() + self.lobby_players.len() * 17);
-        message.push(0x05); // GameStart
+        message.push(LobbyMessageType::GameStart as u8);
         message.push(self.lobby_players.len() as u8);
         message.extend_from_slice(&self.game_state.tick.to_le_bytes());
         message.extend_from_slice(&(state_bytes.len() as u32).to_le_bytes());

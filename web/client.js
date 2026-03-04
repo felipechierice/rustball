@@ -45,13 +45,6 @@ const CONNECTION_LOCK_TIMEOUT_MS = 15000; // 15s - safety net para não travar b
 let networkPollingInterval = null;
 const NETWORK_POLL_INTERVAL = 50; // 20Hz de polling de rede (50ms)
 let lastConnectionState = 'Disconnected';
-let reconnectAttempts = 0;
-const MAX_RECONNECT_ATTEMPTS = 5;
-const RECONNECT_DELAY = 2000; // 2 segundos entre tentativas
-let reconnectTimeout = null;
-let lastSuccessfulServer = null;
-let lastSuccessfulRoomId = null;
-let currentServerIndex = 0;
 
 // ==========================================
 // Sistema de Background Game Loop (Web Worker)
@@ -64,11 +57,6 @@ let lastWorkerTick = 0;
 let workerTickAccumulator = 0;
 let isTabVisible = true;
 let backgroundFallbackInterval = null;
-
-// Feedback visual de ação primária (renderização apenas, não afeta física)
-let actionPressTimestamp = 0;
-const ACTION_INDICATOR_MIN_DURATION = 100; // ms - tempo mínimo que o indicador de ação aparece
-let wasActionPressed = false; // para detectar borda de subida do input de ação
 
 // Constantes de input (serão definidas pelo WASM)
 let INPUT_UP = 1;
@@ -520,7 +508,6 @@ function lockConnectionUI() {
             console.warn('[Rustball] Connection lock timeout — desconectando sessão e desbloqueando UI');
             if (game && game.disconnect) {
                 stopNetworkPolling();
-                cancelReconnect();
                 game.disconnect();
             }
             unlockConnectionUI();
@@ -569,7 +556,7 @@ function unlockConnectionUI() {
  * Cria uma sala automaticamente e conecta ao servidor
  * Esta é a função principal de inicialização de rede
  */
-async function autoCreateRoom() {
+async function autoCreateRoom(serverIndex = 0) {
     if (isConnecting) {
         console.warn('[Rustball] autoCreateRoom ignorado: já conectando');
         return;
@@ -589,17 +576,12 @@ async function autoCreateRoom() {
     // Atualiza a UI
     document.getElementById('room-id-display').textContent = roomId;
     
-    const server = window.MATCHBOX_SERVERS[currentServerIndex];
+    const server = window.MATCHBOX_SERVERS[serverIndex];
     
     try {
         updateConnectionStatus(`🟡 Conectando (${server.includes('localhost') ? 'local' : 'online'})...`, 'connecting');
         
         await game.create_room(server, roomId);
-        
-        // Salva informações para reconexão
-        lastSuccessfulServer = server;
-        lastSuccessfulRoomId = roomId;
-        reconnectAttempts = 0;
         
         // Inicia polling de rede independente
         startNetworkPolling();
@@ -614,15 +596,13 @@ async function autoCreateRoom() {
         updateConnectionStatus('❌ Erro: ' + (server.includes('localhost') ? 'Servidor local offline' : 'Servidor público offline'), 'disconnected');
         
         // Tenta próximo servidor
-        if (currentServerIndex < window.MATCHBOX_SERVERS.length - 1) {
-            currentServerIndex++;
+        if (serverIndex < window.MATCHBOX_SERVERS.length - 1) {
             // Desbloqueia antes de chamar recursivamente (a próxima chamada vai travar de novo)
             unlockConnectionUI();
-            await autoCreateRoom();
+            await autoCreateRoom(serverIndex + 1);
             return;
         } else {
             // Todos os servidores falharam
-            currentServerIndex = 0;
             updateConnectionStatus('❌ Todos servidores offline. Recarregue a página.', 'disconnected');
             unlockConnectionUI();
         }
@@ -823,81 +803,7 @@ function stopNetworkPolling() {
     }
 }
 
-/**
- * Verifica o estado da conexão e tenta reconectar se necessário
- */
-function checkConnectionState(state) {
-    // Detecta transição de conectado para desconectado
-    if (lastConnectionState.includes('Connected') && state.includes('Disconnected')) {
-        console.log('[Rustball] Connection lost! Attempting reconnect...');
-        attemptReconnect();
-    }
-    lastConnectionState = state;
-}
 
-/**
- * Tenta reconectar ao servidor
- */
-async function attemptReconnect() {
-    // Não tenta reconectar se não temos informações do servidor
-    if (!lastSuccessfulServer || !lastSuccessfulRoomId) {
-        console.log('[Rustball] No server info for reconnect');
-        return;
-    }
-    
-    // Verifica limite de tentativas
-    if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-        console.log('[Rustball] Max reconnect attempts reached');
-        updateConnectionStatus('❌ Conexão perdida (tentativas esgotadas)', 'disconnected');
-        stopNetworkPolling();
-        cancelReconnect();
-        return;
-    }
-    
-    reconnectAttempts++;
-    updateConnectionStatus(`🟡 Reconectando... (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})`, 'connecting');
-    
-    // Desconecta sessão anterior
-    if (game && game.disconnect) {
-        game.disconnect();
-    }
-    
-    // Aguarda um pouco antes de reconectar
-    reconnectTimeout = setTimeout(async () => {
-        try {
-            console.log(`[Rustball] Reconnect attempt ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}`);
-            
-            // Recarrega stadium para garantir estado limpo
-            await loadStadium('default_map.json');
-            await loadGameScript('soccer.rhai');
-            initGameEntities();
-            
-            // Tenta reconectar (como criador da sala)
-            await game.create_room(lastSuccessfulServer, lastSuccessfulRoomId);
-            
-            // Sucesso - reinicia polling
-            startNetworkPolling();
-            reconnectAttempts = 0;
-            updateConnectionStatus('🟡 Reconectando ao peer...', 'connecting');
-            
-        } catch (e) {
-            console.log(`[Rustball] Reconnect failed: ${e}`);
-            // Tenta novamente após delay
-            attemptReconnect();
-        }
-    }, RECONNECT_DELAY);
-}
-
-/**
- * Cancela tentativa de reconexão pendente
- */
-function cancelReconnect() {
-    if (reconnectTimeout) {
-        clearTimeout(reconnectTimeout);
-        reconnectTimeout = null;
-    }
-    reconnectAttempts = 0;
-}
 
 /**
  * Configura os event listeners de input
@@ -949,10 +855,6 @@ function setupInput() {
         }
         
         if (keyMap[e.code]) {
-            // Detecta borda de subida da tecla de ação para feedback visual
-            if ((keyMap[e.code] & INPUT_ACTION) && !(inputState & INPUT_ACTION)) {
-                actionPressTimestamp = performance.now();
-            }
             inputState |= keyMap[e.code];
             e.preventDefault();
         }
@@ -1055,7 +957,6 @@ function setupUI() {
         // Desconecta da sala atual
         if (game.disconnect) {
             stopNetworkPolling();
-            cancelReconnect();
             game.disconnect();
         }
 
@@ -1074,12 +975,6 @@ function setupUI() {
             
             await game.join_room(server, roomId);
             
-            // Salva informações para reconexão
-            lastSuccessfulServer = server;
-            lastSuccessfulRoomId = roomId;
-            reconnectAttempts = 0;
-            currentServerIndex = serverIndex;
-            
             // Inicia polling de rede independente
             startNetworkPolling();
             
@@ -1097,8 +992,7 @@ function setupUI() {
                 await attemptJoinRoom(roomId, serverIndex + 1);
                 return;
             } else {
-                // Todos os servidores falharam — reseta índice e mostra erro
-                currentServerIndex = 0;
+                // Todos os servidores falharam — mostra erro
                 updateConnectionStatus(`❌ Não foi possível conectar à sala "${roomId}". Todos servidores falharam. Tente novamente.`, 'disconnected');
                 unlockConnectionUI();
             }
@@ -1130,7 +1024,6 @@ function setupUI() {
 
         if (game && game.disconnect) {
             stopNetworkPolling();
-            cancelReconnect();
             game.disconnect();
             
             // Cria uma nova sala automaticamente
@@ -1167,10 +1060,14 @@ function setupUI() {
                 updateConnectionStatus('🟡 Iniciando partida...', 'connecting');
             } else if (state.includes('InLobby')) {
                 const playerCount = game.lobby_player_count ? game.lobby_player_count() : 1;
+                console.log(`[Client] Detected InLobby state with ${playerCount} players`);
                 updateConnectionStatus(`🟢 No lobby (${playerCount} jogador${playerCount > 1 ? 'es' : ''})`, 'connected');
                 updateLobbyUI();
                 // Entrou no lobby — desbloqueia UI
-                if (isConnecting) unlockConnectionUI();
+                if (isConnecting) {
+                    console.log('[Client] Unlocking UI (entered lobby)');
+                    unlockConnectionUI();
+                }
             } else if (state.includes('Connecting')) {
                 updateConnectionStatus('🟡 Conectando...', 'connecting');
             } else if (state.includes('Disconnected')) {
