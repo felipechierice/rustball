@@ -158,17 +158,12 @@ impl RustballGame {
         Ok(())
     }
     
-    /// Configura o spawn de peer para late join (multiplayer)
-    /// O mapa deve definir onde e como spawnar novos jogadores
+    /// Configura propriedades de física para spawn de jogadores em multiplayer
+    /// Posição, cor, IDs e grupos de colisão são calculados automaticamente
     #[wasm_bindgen]
-    pub fn set_peer_spawn_config(&mut self, entity_id: u32, x: f32, y: f32,
-                                  radius: f32, mass: f32, color: u32, controller_id: u32,
-                                  c_group: u32, c_mask: u32, acceleration: f32,
-                                  max_speed: f32, damping: f32) {
-        self.network.set_peer_spawn_config(
-            entity_id, x, y, radius, mass, color, controller_id as usize, c_group, c_mask,
-            acceleration, max_speed, damping
-        );
+    pub fn set_peer_spawn_config(&mut self, radius: f32, mass: f32, restitution: f32,
+                                  acceleration: f32, max_speed: f32, damping: f32) {
+        self.network.set_peer_spawn_config(radius, mass, restitution, acceleration, max_speed, damping);
     }
     
     /// Retorna o script de jogo atual (se houver)
@@ -190,8 +185,10 @@ impl RustballGame {
     
     /// Cria e adiciona uma entidade ao jogo
     /// 
+    /// O ID é gerado automaticamente pela engine (determinístico e único).
+    /// Retorna o ID atribuído à entidade.
+    /// 
     /// # Parâmetros
-    /// * `id` - ID único da entidade
     /// * `x, y` - Posição inicial
     /// * `radius` - Raio do círculo de colisão
     /// * `mass` - Massa
@@ -200,7 +197,6 @@ impl RustballGame {
     #[wasm_bindgen]
     pub fn add_entity(
         &mut self,
-        id: u32,
         x: f32,
         y: f32,
         radius: f32,
@@ -209,9 +205,11 @@ impl RustballGame {
         controller_id: i32,
         c_group: u32,
         c_mask: u32,
-    ) {
+    ) -> u32 {
         use crate::entity::Entity;
         use crate::math::Vec2;
+        
+        let id = self.game_state.generate_entity_id();
         
         let mut entity = Entity::new_dynamic(
             id,
@@ -232,6 +230,7 @@ impl RustballGame {
         }
         
         self.game_state.add_entity(entity);
+        id
     }
     
     /// Define uma variável global do jogo

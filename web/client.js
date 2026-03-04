@@ -220,24 +220,16 @@ async function loadStadium(mapPath = 'default_map.json') {
                 COLORS.background = stadiumVisuals.bg_color || COLORS.background;
             }
             
-            // Configura spawn de peer se definido no mapa
-            if (currentMapConfig.entities && currentMapConfig.entities.player2) {
-                const p2 = currentMapConfig.entities.player2;
-                const color = parseColorToRGBA(p2.color);
-                const c_group = p2.c_group ?? (1 << p2.id);
-                const c_mask = p2.c_mask ?? 0xFFFFFFFF;
-                
-                // Pega configurações de física do player
-                const playerConfig = currentMapConfig.player || {};
-                const acceleration = playerConfig.acceleration ?? 0.1;
-                const max_speed = playerConfig.max_speed ?? 5.0;
-                const damping = playerConfig.damping ?? 0.96;
-                
-                game.set_peer_spawn_config(
-                    p2.id, p2.x, p2.y, p2.radius, p2.mass, color, p2.controller_id, 
-                    c_group, c_mask, acceleration, max_speed, damping
-                );
-            }
+            // Configura spawn de peer para multiplayer (propriedades de física do JSON)
+            const playerConfig = currentMapConfig.player || {};
+            game.set_peer_spawn_config(
+                playerConfig.radius ?? 15.0,
+                playerConfig.mass ?? 1.0,
+                playerConfig.restitution ?? 0.0,
+                playerConfig.acceleration ?? 0.1,
+                playerConfig.max_speed ?? 5.0,
+                playerConfig.damping ?? 0.96
+            );
         }
         return true;
     } catch (e) {
@@ -308,19 +300,19 @@ function initGameEntities() {
     if (entities.player1) {
         const p1 = entities.player1;
         const color = parseColorToRGBA(p1.color);
-        const c_group = p1.c_group ?? (1 << p1.id);
+        const c_group = p1.c_group ?? 1;
         const c_mask = p1.c_mask ?? 0xFFFFFFFF;
-        console.log(`Creating player1: id=${p1.id}, c_group=${c_group}, c_mask=${c_mask}`);
-        game.add_entity(p1.id, p1.x, p1.y, p1.radius, p1.mass, color, p1.controller_id, c_group, c_mask);
+        const p1Id = game.add_entity(p1.x, p1.y, p1.radius, p1.mass, color, p1.controller_id, c_group, c_mask);
+        console.log(`Creating player1: id=${p1Id}, c_group=${c_group}, c_mask=${c_mask}`);
         
         // Aplica configurações de física do jogador do JSON
         const playerConfig = currentMapConfig.player;
         if (playerConfig) {
-            const restitution = 0.0; // Jogadores não quicam
+            const restitution = playerConfig.restitution ?? 0.0;
             const damping = playerConfig.damping ?? 0.96;
             const max_speed = playerConfig.max_speed ?? 5.0;
             const acceleration = playerConfig.acceleration ?? 0.1;
-            game.set_entity_physics(p1.id, restitution, damping, max_speed, acceleration);
+            game.set_entity_physics(p1Id, restitution, damping, max_speed, acceleration);
             console.log(`Player1 physics: damping=${damping}, max_speed=${max_speed}, acceleration=${acceleration}`);
         }
     }
@@ -329,10 +321,10 @@ function initGameEntities() {
     if (entities.ball) {
         const ball = entities.ball;
         const color = parseColorToRGBA(ball.color);
-        const c_group = ball.c_group ?? (1 << ball.id);
+        const c_group = ball.c_group ?? 4;
         const c_mask = ball.c_mask ?? 0xFFFFFFFF;
-        console.log(`Creating ball: c_group=${c_group}, c_mask=${c_mask}`);
-        game.add_entity(ball.id, ball.x, ball.y, ball.radius, ball.mass, color, ball.controller_id, c_group, c_mask);
+        const ballId = game.add_entity(ball.x, ball.y, ball.radius, ball.mass, color, ball.controller_id, c_group, c_mask);
+        console.log(`Creating ball: id=${ballId}, c_group=${c_group}, c_mask=${c_mask}`);
         
         // Aplica configurações de física da bola do JSON
         const ballConfig = currentMapConfig.ball;
@@ -340,13 +332,13 @@ function initGameEntities() {
             const restitution = ballConfig.bounciness ?? 0.5;
             const damping = ballConfig.damping ?? 0.99;
             const max_speed = ballConfig.max_speed ?? 15.0;
-            game.set_entity_physics(ball.id, restitution, damping, max_speed, 0.0);
+            game.set_entity_physics(ballId, restitution, damping, max_speed, 0.0);
             console.log(`Ball physics: restitution=${restitution}, damping=${damping}, max_speed=${max_speed}`);
             
             // Aplica cor da borda da bola se definida
             if (ballConfig.border_color) {
                 const borderColor = parseColorToRGBA(ballConfig.border_color);
-                game.set_entity_border_color(ball.id, borderColor);
+                game.set_entity_border_color(ballId, borderColor);
                 console.log(`Ball border color: ${ballConfig.border_color}`);
             }
         }

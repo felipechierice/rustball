@@ -88,28 +88,16 @@ pub struct NetworkStats {
     pub predicted_frames: u8,
 }
 
-/// Configuração de spawn para novos jogadores (late join)
-/// Define como uma nova entidade controlável é criada quando um peer conecta
+/// Configuração de física para spawn de jogadores em multiplayer
+/// Contém apenas propriedades de física; posição, cor, IDs e colisão são calculados automaticamente
 #[derive(Debug, Clone)]
 pub struct PeerSpawnConfig {
-    /// ID da entidade a criar
-    pub entity_id: u32,
-    /// Posição inicial X
-    pub x: f32,
-    /// Posição inicial Y
-    pub y: f32,
     /// Raio da entidade
     pub radius: f32,
     /// Massa da entidade
     pub mass: f32,
-    /// Cor em formato RGBA hex (0xRRGGBBAA)
-    pub color: u32,
-    /// ID do controlador (deve ser diferente do host)
-    pub controller_id: usize,
-    /// Grupo de colisão (bitmask)
-    pub c_group: u32,
-    /// Máscara de colisão (bitmask)
-    pub c_mask: u32,
+    /// Coeficiente de restituição (0.0 = sem quique, 1.0 = quique perfeito)
+    pub restitution: f32,
     /// Aceleração do jogador
     pub acceleration: f32,
     /// Velocidade máxima
@@ -121,15 +109,9 @@ pub struct PeerSpawnConfig {
 impl Default for PeerSpawnConfig {
     fn default() -> Self {
         Self {
-            entity_id: 1,
-            x: 640.0,
-            y: 200.0,
             radius: 15.0,
             mass: 1.0,
-            color: 0x3333FFFF,
-            controller_id: 1,
-            c_group: 2,   // bit 1
-            c_mask: 11,   // bits 0,1,3 = players + paredes externas
+            restitution: 0.0,
             acceleration: 0.1,
             max_speed: 5.0,
             damping: 0.96,
@@ -269,15 +251,12 @@ impl NetworkManager {
         }
     }
     
-    /// Configura o spawn de peer (late join)
-    /// Chamado pelo JS com base nas configurações do mapa
-    pub fn set_peer_spawn_config(&mut self, entity_id: u32, x: f32, y: f32, 
-                                  radius: f32, mass: f32, color: u32, controller_id: usize,
-                                  c_group: u32, c_mask: u32, acceleration: f32, 
-                                  max_speed: f32, damping: f32) {
+    /// Configura propriedades de física para spawn de jogadores em multiplayer
+    /// Chamado pelo JS com propriedades da seção "player" do mapa
+    pub fn set_peer_spawn_config(&mut self, radius: f32, mass: f32, restitution: f32,
+                                  acceleration: f32, max_speed: f32, damping: f32) {
         self.peer_spawn_config = PeerSpawnConfig {
-            entity_id, x, y, radius, mass, color, controller_id, c_group, c_mask,
-            acceleration, max_speed, damping
+            radius, mass, restitution, acceleration, max_speed, damping
         };
     }
     
@@ -823,26 +802,25 @@ impl NetworkManager {
             
             let config = &self.peer_spawn_config;
             
-            // USA next_entity_id para garantir IDs únicos (evita colisão com bola)
-            let entity_id = self.game_state.next_entity_id;
-            self.game_state.next_entity_id += 1;
+            let entity_id = self.game_state.generate_entity_id();
             
             let mut entity = Entity::new_dynamic(
                 entity_id,
                 Vec2::new(x, y),
                 config.radius,
                 config.mass,
-                1 << player.player_index, // c_group único por jogador
-                0xFFFFFFFF, // Colide com tudo
+                1,           // c_group: todos os jogadores no grupo 1 (bit 0)
+                0xFFFFFFFF,  // c_mask: colide com tudo
             );
             
             entity.set_controller(player.player_index);
             entity.set_color(team_colors[player.team as usize]);
+            entity.restitution = config.restitution;
             entity.acceleration = config.acceleration;
             entity.max_speed = config.max_speed;
             entity.damping = config.damping;
             
-            self.game_state.entities.push(entity);
+            self.game_state.add_entity(entity);
             
             log(&format!("[SPAWN] Player {} (entity_id={}) at ({:.0}, {:.0}), team {}", 
                 player.player_index, entity_id, x, y, player.team));

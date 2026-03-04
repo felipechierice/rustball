@@ -194,7 +194,11 @@ impl GameState {
     }
     
     /// Adiciona uma entidade ao jogo (diretamente, sem buffer)
+    /// Atualiza `next_entity_id` para evitar colisões de ID.
     pub fn add_entity(&mut self, entity: Entity) {
+        if entity.id >= self.next_entity_id {
+            self.next_entity_id = entity.id + 1;
+        }
         self.entities.push(entity);
     }
     
