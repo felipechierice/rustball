@@ -36,6 +36,11 @@ let currentState = null;
 // Room ID atual (para multiplayer)
 let currentRoomId = null;
 
+// Guard de conexão: impede múltiplas chamadas simultâneas
+let isConnecting = false;
+let connectionLockTimeout = null;
+const CONNECTION_LOCK_TIMEOUT_MS = 15000; // 15s - safety net para não travar botão para sempre
+
 // Sistema de persistência de conexão WebRTC
 let networkPollingInterval = null;
 const NETWORK_POLL_INTERVAL = 50; // 20Hz de polling de rede (50ms)
@@ -497,15 +502,86 @@ function generateRoomId() {
 }
 
 /**
+ * Desabilita os botões de conexão e mostra estado de "Conectando"
+ * Inclui safety timeout para nunca travar a UI permanentemente.
+ */
+function lockConnectionUI() {
+    isConnecting = true;
+
+    // Limpa timeout anterior se existir
+    if (connectionLockTimeout) {
+        clearTimeout(connectionLockTimeout);
+    }
+
+    // Safety net: desbloqueia automaticamente após timeout.
+    // Também desconecta a sessão morta para que a próxima tentativa comece limpa.
+    connectionLockTimeout = setTimeout(() => {
+        if (isConnecting) {
+            console.warn('[Rustball] Connection lock timeout — desconectando sessão e desbloqueando UI');
+            if (game && game.disconnect) {
+                stopNetworkPolling();
+                cancelReconnect();
+                game.disconnect();
+            }
+            unlockConnectionUI();
+            updateConnectionStatus('⚠️ Timeout — tente novamente', 'disconnected');
+        }
+    }, CONNECTION_LOCK_TIMEOUT_MS);
+
+    const btnJoin = document.getElementById('btn-join-room');
+    const btnDisconnect = document.getElementById('btn-disconnect');
+    if (btnJoin) {
+        btnJoin.disabled = true;
+        btnJoin._originalText = btnJoin._originalText || btnJoin.textContent;
+        btnJoin.textContent = '⏳ Conectando...';
+    }
+    if (btnDisconnect) {
+        btnDisconnect.disabled = true;
+        btnDisconnect._originalText = btnDisconnect._originalText || btnDisconnect.textContent;
+        btnDisconnect.textContent = '⏳ Aguarde...';
+    }
+}
+
+/**
+ * Reabilita os botões de conexão e restaura texto original
+ */
+function unlockConnectionUI() {
+    isConnecting = false;
+
+    if (connectionLockTimeout) {
+        clearTimeout(connectionLockTimeout);
+        connectionLockTimeout = null;
+    }
+
+    const btnJoin = document.getElementById('btn-join-room');
+    const btnDisconnect = document.getElementById('btn-disconnect');
+    if (btnJoin) {
+        btnJoin.disabled = false;
+        btnJoin.textContent = btnJoin._originalText || '➡️ Entrar';
+    }
+    if (btnDisconnect) {
+        btnDisconnect.disabled = false;
+        btnDisconnect.textContent = btnDisconnect._originalText || '🔄 Criar Nova Sala';
+    }
+}
+
+/**
  * Cria uma sala automaticamente e conecta ao servidor
  * Esta é a função principal de inicialização de rede
  */
 async function autoCreateRoom() {
+    if (isConnecting) {
+        console.warn('[Rustball] autoCreateRoom ignorado: já conectando');
+        return;
+    }
+
     if (!game || !game.connect) {
         console.error('WASM não carregado, não é possível criar sala');
         updateConnectionStatus('❌ WASM não carregado', 'disconnected');
         return;
     }
+
+    lockConnectionUI();
 
     const roomId = generateRoomId();
     currentRoomId = roomId;
@@ -530,6 +606,9 @@ async function autoCreateRoom() {
         
         updateConnectionStatus('🟡 Aguardando jogador 2...', 'connecting');
         console.log(`Sala criada: ${roomId} no servidor ${server}`);
+
+        // Host: sala criada com sucesso — podemos desbloquear a UI
+        unlockConnectionUI();
     } catch (e) {
         console.error('Erro ao criar sala:', e);
         updateConnectionStatus('❌ Erro: ' + (server.includes('localhost') ? 'Servidor local offline' : 'Servidor público offline'), 'disconnected');
@@ -537,11 +616,15 @@ async function autoCreateRoom() {
         // Tenta próximo servidor
         if (currentServerIndex < window.MATCHBOX_SERVERS.length - 1) {
             currentServerIndex++;
+            // Desbloqueia antes de chamar recursivamente (a próxima chamada vai travar de novo)
+            unlockConnectionUI();
             await autoCreateRoom();
+            return;
         } else {
-            // Todos os servidores falharam, reseta e tenta novamente depois
+            // Todos os servidores falharam
             currentServerIndex = 0;
             updateConnectionStatus('❌ Todos servidores offline. Recarregue a página.', 'disconnected');
+            unlockConnectionUI();
         }
     }
 }
@@ -697,14 +780,36 @@ function handleVisibilityChange() {
 // ==========================================
 
 /**
- * Inicia o polling de rede independente do requestAnimationFrame
- * NOTA: Desabilitado porque poll_network() já é chamado no game loop.
- * Ter dois pollings causava race conditions na detecção de conexão.
- * O game loop (60Hz) é suficiente para manter a conexão WebRTC.
+ * Inicia o polling de rede independente do requestAnimationFrame.
+ *
+ * NECESSÁRIO porque quando a aba está inativa o navegador throttle
+ * requestAnimationFrame (~0 fps) e até postMessage de Workers (~1/s).
+ * Um setInterval na main thread é throttled a mínimo ~1 Hz em background,
+ * mas isso é suficiente para:
+ *   - pump do socket WebRTC (update_peers / ICE candidates)
+ *   - processar LobbyJoin / enviar LobbyAck
+ *   - manter a conexão P2P viva
+ *
+ * Quando a aba está ATIVA, o requestAnimationFrame já chama poll_network()
+ * a 60 Hz. As chamadas extras deste interval são no-ops baratos (JS é
+ * single-threaded, sem race conditions).
  */
 function startNetworkPolling() {
-    // Polling desabilitado - poll_network() é chamado no game loop
-    console.log('[Rustball] Network polling via game loop (60Hz)');
+    // Evita múltiplos intervals
+    stopNetworkPolling();
+
+    networkPollingInterval = setInterval(() => {
+        if (!game || !game.poll_network) return;
+
+        const justConnected = game.poll_network();
+        if (justConnected) {
+            // Transição crítica de estado — reseta accumulators
+            accumulator = 0;
+            workerTickAccumulator = 0;
+        }
+    }, NETWORK_POLL_INTERVAL); // 50 ms → 20 Hz quando ativo, ~1 Hz em background
+
+    console.log(`[Rustball] Network polling started (${NETWORK_POLL_INTERVAL}ms interval)`);
 }
 
 /**
@@ -919,6 +1024,12 @@ function setupUI() {
 
     // Botão Entrar em Outra Sala (sai da sala atual e entra em outra)
     document.getElementById('btn-join-room').addEventListener('click', async () => {
+        // Guard: impede cliques duplos durante conexão
+        if (isConnecting) {
+            console.warn('[Rustball] Join ignorado: já conectando');
+            return;
+        }
+
         if (!game || !game.connect) {
             updateConnectionStatus('❌ WASM não carregado', 'disconnected');
             return;
@@ -929,6 +1040,8 @@ function setupUI() {
             updateConnectionStatus('❌ Digite um ID de sala', 'disconnected');
             return;
         }
+
+        lockConnectionUI();
         
         // Desconecta da sala atual
         if (game.disconnect) {
@@ -961,17 +1074,26 @@ function setupUI() {
             startNetworkPolling();
             
             updateConnectionStatus('🟡 Conectando ao host...', 'connecting');
+            // NÃO desbloqueamos aqui! O join_room() resolveu apenas o signaling WebRTC.
+            // O lobby join (aceite pelo host) acontece de forma assíncrona via polling.
+            // O unlock será feito pelo polling de status ao detectar InLobby/Connected.
         } catch (e) {
             updateConnectionStatus('❌ Erro ao conectar', 'disconnected');
             
             // Tenta próximo servidor
             if (currentServerIndex < window.MATCHBOX_SERVERS.length - 1) {
                 currentServerIndex++;
+                // Desbloqueia antes de retry recursivo (o retry vai travar de novo)
+                unlockConnectionUI();
                 document.getElementById('btn-join-room').click();
+                return;
             } else {
                 // Fallback: cria nova sala própria
                 currentServerIndex = 0;
+                // Desbloqueia antes de chamar autoCreateRoom (ela vai travar de novo)
+                unlockConnectionUI();
                 await autoCreateRoom();
+                return;
             }
         }
     });
@@ -993,6 +1115,12 @@ function setupUI() {
 
     // Botão Desconectar (cria nova sala própria)
     document.getElementById('btn-disconnect').addEventListener('click', async () => {
+        // Guard: impede cliques duplos durante conexão
+        if (isConnecting) {
+            console.warn('[Rustball] Disconnect ignorado: já conectando');
+            return;
+        }
+
         if (game && game.disconnect) {
             stopNetworkPolling();
             cancelReconnect();
@@ -1021,6 +1149,8 @@ function setupUI() {
             if (state.includes('Connected') && !state.includes('WaitingForPeer')) {
                 updateConnectionStatus('🟢 Conectado! Jogando...', 'connected');
                 hideLobbySection();
+                // Conexão estabelecida — garante que UI esteja desbloqueada
+                if (isConnecting) unlockConnectionUI();
             } else if (state.includes('Synchronizing')) {
                 updateConnectionStatus('🟡 Sincronizando com peer...', 'connecting');
             } else if (state.includes('StartingGame')) {
@@ -1029,11 +1159,17 @@ function setupUI() {
                 const playerCount = game.lobby_player_count ? game.lobby_player_count() : 1;
                 updateConnectionStatus(`🟢 No lobby (${playerCount} jogador${playerCount > 1 ? 'es' : ''})`, 'connected');
                 updateLobbyUI();
+                // Entrou no lobby — desbloqueia UI
+                if (isConnecting) unlockConnectionUI();
             } else if (state.includes('WaitingForPeer')) {
-                // Legacy - pode ser removido após testar
                 updateConnectionStatus('🟢 Na sala (aguardando jogador 2)', 'connected');
+                // Host está na sala — desbloqueia UI
+                if (isConnecting) unlockConnectionUI();
             } else if (state.includes('EstablishingP2P')) {
                 updateConnectionStatus('🟡 Estabelecendo conexão P2P...', 'connecting');
+            } else if (state.includes('Disconnected')) {
+                // Desconectou — desbloqueia para permitir nova tentativa
+                if (isConnecting) unlockConnectionUI();
             }
         }
     }, 500);

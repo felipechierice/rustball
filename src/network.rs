@@ -346,8 +346,15 @@ pub struct NetworkManager {
     /// Flag para indicar se já processamos o primeiro frame online
     first_frame_processed: bool,
     
-    /// Flag para indicar se já enviamos LobbyJoin (evita duplicatas)
-    lobby_join_sent: bool,
+    /// Timestamp (ms) do último envio de LobbyJoin (0.0 = nunca enviou).
+    /// Usado para retransmitir periodicamente até receber LobbyAck,
+    /// protegendo contra perda silenciosa no reliable channel.
+    lobby_join_sent_at: f64,
+    
+    /// Todos os PeerIds que detectamos via connected_peers() durante a fase Connecting.
+    /// Necessário porque connected_peers() é um drain e porque numa sala com N jogadores,
+    /// não sabemos qual peer é o host. Enviamos LobbyJoin para TODOS; só o host responde.
+    lobby_target_peers: Vec<PeerId>,
     
     /// PeerId do host (armazenado pelos peers para relay na star topology)
     host_peer_id: Option<PeerId>,
@@ -385,7 +392,8 @@ impl NetworkManager {
             game_script: None,
             peer_spawn_config: PeerSpawnConfig::default(),
             first_frame_processed: false,
-            lobby_join_sent: false,
+            lobby_join_sent_at: 0.0,
+            lobby_target_peers: Vec::new(),
             host_peer_id: None,
         }
     }
@@ -426,6 +434,9 @@ impl NetworkManager {
         self.local_handle = Some(0); // Host é sempre player 0
         self.connect_internal(signaling_url, room_id).await?;
         
+        // Host entra no lobby imediatamente (ele É o lobby)
+        self.state = ConnectionState::InLobby;
+        
         // Host se adiciona como primeiro jogador no lobby
         self.lobby_players.clear();
         self.lobby_players.push(LobbyPlayer {
@@ -448,7 +459,8 @@ impl NetworkManager {
         self.is_room_creator = false;
         self.is_host = false;
         self.lobby_players.clear();
-        self.lobby_join_sent = false; // Reset flag para nova tentativa de join
+        self.lobby_join_sent_at = 0.0; // Reset para nova tentativa de join
+        self.lobby_target_peers.clear(); // Limpa peers conhecidos da sessão anterior
         self.connect_internal(signaling_url, room_id).await
     }
 
@@ -483,7 +495,9 @@ impl NetworkManager {
         });
         
         self.socket = Some(socket);
-        self.state = ConnectionState::InLobby;
+        // State permanece como Connecting.
+        // - Host: create_room() seta InLobby logo após retornar.
+        // - Peer: transiciona para InLobby somente ao receber LobbyAck do host.
         
         Ok(())
     }
@@ -543,8 +557,9 @@ impl NetworkManager {
         let connected_peers: Vec<PeerId> = socket.connected_peers().collect();
 
         match self.state {
-            ConnectionState::InLobby => {
+            ConnectionState::Connecting | ConnectionState::InLobby => {
                 // Processa mensagens recebidas do canal confiável (lobby control)
+                // Peers ficam em Connecting até receber LobbyAck; hosts já estão em InLobby.
                 for (peer_id, message) in socket.channel_mut(RELIABLE_CHANNEL).receive() {
                     if message.is_empty() { continue; }
                     
@@ -573,10 +588,32 @@ impl NetworkManager {
                     }
                 }
                 
-                // Peer envia LobbyJoin quando conecta ao host (apenas uma vez)
-                if !self.is_host && !connected_peers.is_empty() && !self.lobby_join_sent {
-                    self.lobby_join_sent = true; // Marca ANTES de enviar para evitar race condition
-                    self.send_lobby_join(&connected_peers[0]);
+                // Peer envia LobbyJoin para TODOS os peers conectados.
+                // Numa sala com N jogadores, não sabemos qual PeerId é o host.
+                // connected_peers() é um drain, então acumulamos em lobby_target_peers.
+                // Só o host processa LobbyJoin; non-hosts ignoram (check is_host).
+                // Retransmite a cada 2s até receber LobbyAck (state == Connecting).
+                if !self.is_host && self.state == ConnectionState::Connecting {
+                    // Acumula novos peers detectados neste tick
+                    for &peer_id in &connected_peers {
+                        if !self.lobby_target_peers.contains(&peer_id) {
+                            self.lobby_target_peers.push(peer_id);
+                            log(&format!("[LOBBY] Discovered peer {:?} (total: {})", peer_id, self.lobby_target_peers.len()));
+                        }
+                    }
+                    
+                    if !self.lobby_target_peers.is_empty() {
+                        const LOBBY_JOIN_RETRY_MS: f64 = 2000.0;
+                        let now = now_ms();
+                        if self.lobby_join_sent_at == 0.0 || (now - self.lobby_join_sent_at) >= LOBBY_JOIN_RETRY_MS {
+                            self.lobby_join_sent_at = now;
+                            // Broadcast para TODOS os peers conhecidos
+                            let targets = self.lobby_target_peers.clone();
+                            for peer_id in &targets {
+                                self.send_lobby_join(peer_id);
+                            }
+                        }
+                    }
                 }
                 
                 // Host detecta novos peers (já tratado via mensagem LobbyJoin)
@@ -646,6 +683,9 @@ impl NetworkManager {
         let total_players = message[3] as usize;
         
         self.local_handle = Some(player_index);
+        
+        // Agora sim estamos confirmados no lobby do host
+        self.state = ConnectionState::InLobby;
         
         // Reconstrói lista do lobby (será atualizada pelo LobbyUpdate)
         self.lobby_players.clear();
@@ -1171,10 +1211,6 @@ impl NetworkManager {
                 
                 // Atualiza estatísticas de rollback
                 if had_rollback {
-                }
-                
-                // Atualiza estatísticas de rollback
-                if had_rollback {
                     self.net_stats.rollback_count += 1;
                     self.net_stats.last_rollback_frame = self.game_state.tick as i32;
                     if rollback_frames > self.net_stats.max_rollback_frames {
@@ -1242,6 +1278,8 @@ impl NetworkManager {
         self.lobby_players.clear();
         self.error_message = None;
         self.first_frame_processed = false;
+        self.lobby_join_sent_at = 0.0;
+        self.lobby_target_peers.clear();
         self.host_peer_id = None;
     }
     
