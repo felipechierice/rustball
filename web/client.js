@@ -84,12 +84,81 @@ let COLORS = {
     goalNet: 'rgba(255, 255, 255, 0.3)',
 };
 
-// Sistema de zoom e câmera
-let currentZoom = 1.4;  // Nível de zoom atual
-const ZOOM_LEVELS = [1, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2];  // Níveis de zoom para teclas 1-7
-let cameraX = 0;  // Posição X da câmera (para seguir entidade)
-let cameraY = 0;  // Posição Y da câmera
-const CAMERA_SMOOTHING = 0.03;  // Suavização do movimento da câmera (0-1, menor = mais suave)
+// ==========================================
+// SISTEMA DE CÂMERA LOCAL
+// ==========================================
+// A câmera é gerenciada inteiramente pelo JavaScript para:
+// - Não ser afetada por rollbacks do GGRS
+// - Ter smoothing suave no render loop (60-144Hz)
+// - Cada cliente controla sua própria câmera
+
+const camera = {
+    // Posição atual da câmera (interpolada)
+    x: 420,  // Centro do campo padrão
+    y: 200,
+    
+    // Configurações vindas do script Rhai
+    targetId: -1,       // ID da entidade para seguir (-1 = estático)
+    smoothing: 0.1,     // Velocidade de interpolação (0.0-1.0)
+    zoom: 1.4,          // Nível de zoom
+    
+    // Níveis de zoom para teclas 1-7
+    zoomLevels: [1, 1.2, 1.4, 1.6, 1.8, 2.0, 4],
+};
+
+/**
+ * Atualiza a câmera para seguir a entidade alvo
+ * Deve ser chamado a cada frame de renderização
+ * 
+ * @param {RustballGame} game - Instância do jogo WASM
+ */
+function updateCamera(game) {
+    if (camera.targetId < 0 || !game) {
+        return; // Modo estático ou sem jogo
+    }
+    
+    // Obtém posição REAL (não extrapolada) da entidade alvo
+    const realPos = game.get_entity_real_position(camera.targetId);
+    
+    if (realPos && realPos.length >= 2) {
+        const targetX = realPos[0];
+        const targetY = realPos[1];
+        
+        // Aplica interpolação suave (lerp)
+        // smoothing: 0.0 = não move, 1.0 = instantâneo
+        const factor = Math.max(0, Math.min(1, camera.smoothing));
+        camera.x += (targetX - camera.x) * factor;
+        camera.y += (targetY - camera.y) * factor;
+    }
+}
+
+/**
+ * Sincroniza configurações de câmera do RenderState
+ * Chamado a cada frame para atualizar target, smoothing, zoom do script
+ */
+function syncCameraSettings(renderState, game) {
+    const scriptTargetId = renderState.camera_target_id();
+    camera.smoothing = renderState.camera_smoothing();
+    camera.zoom = renderState.camera_zoom();
+    
+    // Se o script setou um target_id válido (>= 0), usa ele
+    // Mas verificamos se é o "local player" - nesse caso, cada cliente
+    // precisa descobrir qual é SUA entidade local
+    if (scriptTargetId >= 0 && game) {
+        // Obtém o ID real da entidade do jogador local deste cliente
+        const localEntityId = game.get_local_player_entity_id();
+        
+        // Se o script está tentando seguir uma entidade de jogador,
+        // e temos um jogador local válido, seguimos o jogador local
+        if (localEntityId >= 0) {
+            camera.targetId = localEntityId;
+        } else {
+            camera.targetId = scriptTargetId;
+        }
+    } else {
+        camera.targetId = scriptTargetId;
+    }
+}
 
 // Configurações de interpolação
 let interpolationEnabled = true;  // Se a interpolação está ativada
@@ -764,8 +833,10 @@ function setupInput() {
         // Teclas de zoom (1-7)
         if (e.code >= 'Digit1' && e.code <= 'Digit7') {
             const zoomIndex = parseInt(e.code.charAt(5)) - 1;  // 'Digit1' -> 0, 'Digit7' -> 6
-            if (zoomIndex >= 0 && zoomIndex < ZOOM_LEVELS.length) {
-                const newZoom = ZOOM_LEVELS[zoomIndex];
+            if (zoomIndex >= 0 && zoomIndex < camera.zoomLevels.length) {
+                const newZoom = camera.zoomLevels[zoomIndex];
+                // Atualiza zoom local e no WASM (para que o script possa ler)
+                camera.zoom = newZoom;
                 if (game && game.set_camera_zoom) {
                     game.set_camera_zoom(newZoom);
                 }
@@ -940,6 +1011,14 @@ function setupUI() {
         }
     });
 
+    // Botão Começar Partida (apenas host pode usar)
+    document.getElementById('btn-start-game').addEventListener('click', () => {
+        if (game && game.start_game) {
+            console.log('🎮 Host starting game...');
+            game.start_game();
+        }
+    });
+
     // Polling para atualizar status de conexão e sincronizar timing
     // Polling para atualizar status de conexão (só visual, sem reset de timing)
     // O reset de timing agora é feito de forma síncrona no game loop via poll_network()
@@ -949,13 +1028,17 @@ function setupUI() {
             
             if (state.includes('Connected') && !state.includes('WaitingForPeer')) {
                 updateConnectionStatus('🟢 Conectado! Jogando...', 'connected');
+                hideLobbySection();
             } else if (state.includes('Synchronizing')) {
                 updateConnectionStatus('🟡 Sincronizando com peer...', 'connecting');
-            } else if (state.includes('SendingGameState')) {
-                updateConnectionStatus('🟡 Enviando estado do jogo...', 'connecting');
-            } else if (state.includes('ReceivingGameState')) {
-                updateConnectionStatus('🟡 Recebendo estado do jogo...', 'connecting');
+            } else if (state.includes('StartingGame')) {
+                updateConnectionStatus('🟡 Iniciando partida...', 'connecting');
+            } else if (state.includes('InLobby')) {
+                const playerCount = game.lobby_player_count ? game.lobby_player_count() : 1;
+                updateConnectionStatus(`🟢 No lobby (${playerCount} jogador${playerCount > 1 ? 'es' : ''})`, 'connected');
+                updateLobbyUI();
             } else if (state.includes('WaitingForPeer')) {
+                // Legacy - pode ser removido após testar
                 updateConnectionStatus('🟢 Na sala (aguardando jogador 2)', 'connected');
             } else if (state.includes('EstablishingP2P')) {
                 updateConnectionStatus('🟡 Estabelecendo conexão P2P...', 'connecting');
@@ -1116,6 +1199,78 @@ function updateConnectionStatus(text, state) {
     const statusEl = document.getElementById('connection-status');
     statusEl.textContent = text;
     statusEl.className = `status-${state}`;
+}
+
+/**
+ * Atualiza a UI do lobby com a lista de jogadores
+ */
+function updateLobbyUI() {
+    const lobbySection = document.getElementById('lobby-section');
+    const playersList = document.getElementById('lobby-players-list');
+    const startBtn = document.getElementById('btn-start-game');
+    
+    if (!game || !game.get_lobby_players_json) {
+        lobbySection.style.display = 'none';
+        return;
+    }
+    
+    // Mostra a seção do lobby
+    lobbySection.style.display = 'block';
+    
+    // Obtém lista de jogadores do WASM
+    try {
+        const playersJson = game.get_lobby_players_json();
+        const players = JSON.parse(playersJson);
+        
+        // Limpa e reconstrói a lista
+        playersList.innerHTML = '';
+        
+        for (const player of players) {
+            const playerDiv = document.createElement('div');
+            playerDiv.className = `lobby-player team-${player.team}${player.is_local ? ' is-you' : ''}`;
+            
+            let badges = '';
+            if (player.is_host) {
+                badges += '<span class="lobby-player-badge host">HOST</span>';
+            }
+            if (player.is_local) {
+                badges += '<span class="lobby-player-badge you">VOCÊ</span>';
+            }
+            
+            playerDiv.innerHTML = `
+                <span class="lobby-player-name">${escapeHtml(player.name)}</span>
+                ${badges}
+            `;
+            
+            playersList.appendChild(playerDiv);
+        }
+        
+        // Mostra botão de começar apenas para o host
+        const isHost = game.is_host ? game.is_host() : false;
+        startBtn.style.display = isHost ? 'block' : 'none';
+        
+    } catch (e) {
+        console.error('Failed to parse lobby players:', e);
+    }
+}
+
+/**
+ * Esconde a seção do lobby
+ */
+function hideLobbySection() {
+    const lobbySection = document.getElementById('lobby-section');
+    if (lobbySection) {
+        lobbySection.style.display = 'none';
+    }
+}
+
+/**
+ * Escapa HTML para evitar XSS
+ */
+function escapeHtml(str) {
+    const div = document.createElement('div');
+    div.textContent = str;
+    return div.innerHTML;
 }
 
 /**
@@ -1441,14 +1596,20 @@ function smartLerp(prevPos, currPos, prevVel, currVel, t, threshold = 2.0) {
 function captureSnapshot(game) {
     const state = game.get_render_state();
     
+    // Sincroniza configurações de câmera do script (target, smoothing, zoom)
+    syncCameraSettings(state, game);
+    
+    // Atualiza posição da câmera (seguindo entidade)
+    updateCamera(game);
+    
     // Extrai dados das entidades genéricas
     const snapshot = {
         tick: state.tick(),
         entities: [],
         camera: {
-            x: state.camera_x(),
-            y: state.camera_y(),
-            zoom: state.camera_zoom()
+            x: camera.x,       // Posição local da câmera (com smoothing)
+            y: camera.y,
+            zoom: camera.zoom  // Zoom do script
         }
     };
     

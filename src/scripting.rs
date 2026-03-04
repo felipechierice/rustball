@@ -133,19 +133,6 @@ impl ScriptEngine {
             .collect();
         
         // === DESCOBRE IDs REAIS DAS ENTIDADES ===
-        // Player 1 = entidade com controller_id == 0
-        // Player 2 = entidade com controller_id == 1
-        // Bola = primeira entidade SEM controller (ou a menor com c_group & 4 != 0)
-        let player1_id: i64 = entities_snapshot.iter()
-            .find(|e| e.controller_id == Some(0))
-            .map(|e| e.id as i64)
-            .unwrap_or(-1);
-        
-        let player2_id: i64 = entities_snapshot.iter()
-            .find(|e| e.controller_id == Some(1))
-            .map(|e| e.id as i64)
-            .unwrap_or(-1);
-        
         // Bola: procura entidade sem controller que tenha c_group com bit de bola (4)
         // Fallback: primeira entidade sem controller
         let ball_id: i64 = entities_snapshot.iter()
@@ -155,16 +142,17 @@ impl ScriptEngine {
             .unwrap_or(-1);
         
         // LOCAL_PLAYER_ID: descoberta do jogador controlável deste cliente
-        // Em modo offline/host: controller_id == 0
-        // Em modo peer: controller_id == 1
         let local_player_id: i64 = if let Some(index) = local_player_index {
             entities_snapshot.iter()
                 .find(|e| e.controller_id == Some(index))
                 .map(|e| e.id as i64)
                 .unwrap_or(-1)
         } else {
-            // Fallback: se não especificado, usa player1 (controller 0)
-            player1_id
+            // Fallback: se não especificado, usa controller 0
+            entities_snapshot.iter()
+                .find(|e| e.controller_id == Some(0))
+                .map(|e| e.id as i64)
+                .unwrap_or(-1)
         };
         
         let global_vars = state.global_vars.clone();
@@ -173,8 +161,17 @@ impl ScriptEngine {
         let current_tick = state.tick;
         
         // Inputs como i64 para compatibilidade com operações bitwise no Rhai
-        let input_0: i64 = inputs.get_input(0).0 as i64;
-        let input_1: i64 = inputs.get_input(1).0 as i64;
+        // Suporta até 22 jogadores (MAX_PLAYERS expandido)
+        // Usamos Vec para evitar problemas de captura em closures
+        let all_inputs: Vec<i64> = (0..22).map(|i| inputs.get_input(i).0 as i64).collect();
+        
+        // Mantemos variáveis individuais para compatibilidade com scripts existentes
+        let input_0: i64 = all_inputs[0];
+        let input_1: i64 = all_inputs[1];
+        let input_2: i64 = all_inputs[2];
+        let input_3: i64 = all_inputs[3];
+        let input_4: i64 = all_inputs[4];
+        let input_5: i64 = all_inputs[5];
         
         // Gerador de IDs thread-safe para spawns durante o script
         let next_entity_id = Arc::new(Mutex::new(state.next_entity_id));
@@ -196,17 +193,25 @@ impl ScriptEngine {
         scope.push("BTN_3", GameInput::BTN_3 as i64);
         
         // IDs das entidades principais (descobertos dinamicamente)
-        scope.push("PLAYER1_ID", player1_id);
-        scope.push("PLAYER2_ID", player2_id);
+        // NOTA: PLAYER1_ID e PLAYER2_ID foram removidos (legado de 2 jogadores)
+        // Use get_players() para obter lista dinâmica de jogadores
         scope.push("BALL_ID", ball_id);
         
         // LOCAL_PLAYER_ID: ID do jogador controlável deste cliente
         // Permite que cada cliente siga seu próprio jogador em multiplayer
         scope.push("LOCAL_PLAYER_ID", local_player_id);
         
-        // Inputs - MUDAM A CADA FRAME!
+        // Inputs - MUDAM A CADA FRAME! (suporta até 6 jogadores)
         scope.push("INPUT_0", input_0);
         scope.push("INPUT_1", input_1);
+        scope.push("INPUT_2", input_2);
+        scope.push("INPUT_3", input_3);
+        scope.push("INPUT_4", input_4);
+        scope.push("INPUT_5", input_5);
+        
+        // Número de jogadores ativos (entidades com controller)
+        let num_players = entities_snapshot.iter().filter(|e| e.controller_id.is_some()).count() as i64;
+        scope.push("NUM_PLAYERS", num_players);
         
         // Campos e tick
         scope.push("field_width", field_width as f64);
@@ -328,26 +333,30 @@ impl ScriptEngine {
         }
         
         // is_button_pressed(controller_id, button)
-        // Alias: is_button_down
-        // Usa input_0 e input_1 capturados acima (valores simples, sem Arc)
+        // Suporta até 22 jogadores usando Vec de inputs
         {
+            let inputs_vec = all_inputs.clone();
             self.engine.register_fn("is_button_pressed", move |controller_id: i64, button: i64| -> bool {
-                let input = match controller_id {
-                    0 => input_0,
-                    1 => input_1,
-                    _ => 0,
-                };
+                let input = inputs_vec.get(controller_id as usize).copied().unwrap_or(0);
                 (input & button) != 0
             });
         }
+        
+        // is_button_down - alias para is_button_pressed
         {
+            let inputs_vec = all_inputs.clone();
             self.engine.register_fn("is_button_down", move |controller_id: i64, button: i64| -> bool {
-                let input = match controller_id {
-                    0 => input_0,
-                    1 => input_1,
-                    _ => 0,
-                };
+                let input = inputs_vec.get(controller_id as usize).copied().unwrap_or(0);
                 (input & button) != 0
+            });
+        }
+        
+        // get_input(controller_id) -> i64
+        // Retorna o bitmask de input de um jogador específico
+        {
+            let inputs_vec = all_inputs.clone();
+            self.engine.register_fn("get_input", move |controller_id: i64| -> i64 {
+                inputs_vec.get(controller_id as usize).copied().unwrap_or(0)
             });
         }
         

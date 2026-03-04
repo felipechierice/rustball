@@ -346,6 +346,44 @@ impl RustballGame {
     pub fn connection_state(&self) -> String {
         format!("{:?}", self.network.connection_state())
     }
+    
+    /// Retorna o número de jogadores no lobby
+    #[wasm_bindgen]
+    pub fn lobby_player_count(&self) -> usize {
+        self.network.lobby_player_count()
+    }
+    
+    /// Retorna informações dos jogadores no lobby como JSON
+    /// Formato: [{ index: number, name: string, team: number, is_host: bool, is_local: bool }, ...]
+    #[wasm_bindgen]
+    pub fn get_lobby_players_json(&self) -> String {
+        let players = self.network.get_lobby_players();
+        let local_handle = self.network.local_player_handle().unwrap_or(0);
+        
+        let json: Vec<serde_json::Value> = players.iter().map(|p| {
+            serde_json::json!({
+                "index": p.player_index,
+                "name": p.username,
+                "team": p.team,
+                "is_host": p.player_index == 0,
+                "is_local": p.player_index == local_handle
+            })
+        }).collect();
+        serde_json::to_string(&json).unwrap_or_else(|_| "[]".to_string())
+    }
+    
+    /// Host: inicia o jogo com todos os jogadores no lobby
+    #[wasm_bindgen]
+    pub fn start_game(&mut self) -> Result<(), JsValue> {
+        self.network.start_game()
+            .map_err(|e| JsValue::from_str(&e))
+    }
+    
+    /// Retorna se somos o host da sala
+    #[wasm_bindgen]
+    pub fn is_host(&self) -> bool {
+        self.network.is_host()
+    }
 
     /// Define o input local (bitmask de teclas)
     #[wasm_bindgen]
@@ -472,48 +510,9 @@ impl RustballGame {
         if state == ConnectionState::Connected {
             // MODO CONECTADO: usa GGRS para sincronização
             let _ = self.network.advance_game(self.local_input);
-        } else if state == ConnectionState::WaitingForPeer {
-            // HOST SOZINHO: roda o jogo localmente enquanto aguarda peer
-            self.tick_host_solo();
         }
-        // Outros estados: não avança (EstablishingP2P, Synchronizing, etc.)
-    }
-    
-    /// Host roda o jogo sozinho enquanto espera peer
-    /// O estado é mantido em game_state E sincronizado com network para late join
-    fn tick_host_solo(&mut self) {
-        // Adiciona input atual no buffer circular
-        self.input_buffer[self.input_buffer_index] = self.local_input;
-        
-        // Calcula índice do input atrasado
-        let delay = self.input_delay_frames as usize;
-        let buffer_size = self.input_buffer.len();
-        let delayed_index = if delay >= buffer_size {
-            self.input_buffer_index
-        } else {
-            (self.input_buffer_index + buffer_size - delay) % buffer_size
-        };
-        
-        // Usa o input atrasado
-        let delayed_input = self.input_buffer[delayed_index];
-        
-        // Avança o índice do buffer circular
-        self.input_buffer_index = (self.input_buffer_index + 1) % buffer_size;
-        
-        let mut frame_input = FrameInput::new();
-        frame_input.set_input(0, GameInput::new(delayed_input));
-        // Player 2 não existe ainda, input vazio
-        frame_input.set_input(1, GameInput::default());
-        
-        advance_frame_with_script(
-            &mut self.game_state,
-            &frame_input,
-            self.game_script.as_deref(),
-            self.network.local_player_handle().map(|h| h as usize),
-        );
-        
-        // Sincroniza estado com o network manager para late join
-        self.network.sync_game_state(&self.game_state);
+        // No lobby (InLobby) ou sincronizando: não avança física
+        // A partida só começa quando o host chama start_game()
     }
 
     /// Atualiza o estado da rede (polling de socket WebRTC)
@@ -532,12 +531,9 @@ impl RustballGame {
             
             // Detecta transições que requerem reset do accumulator para sincronização
             let should_reset = 
-                // Host: quando peer começa a conectar, pausa o jogo
-                (prev_state == ConnectionState::WaitingForPeer && 
-                 state == ConnectionState::EstablishingP2P) ||
-                // Ambos: quando GGRS fica pronto para rodar
-                (state == ConnectionState::Connected && 
-                 prev_state != ConnectionState::Connected);
+                // Quando GGRS fica pronto para rodar
+                state == ConnectionState::Connected && 
+                 prev_state != ConnectionState::Connected;
             
             if should_reset {
                 let old_acc = self.accumulated_time;
@@ -546,7 +542,6 @@ impl RustballGame {
                 self.recent_rollback_count = 0;
                 self.timing_adjustment_ms = 0.0;
                 
-                // LOG ESTRATÉGICO: Reset do accumulator com valor anterior
                 web_sys::console::log_1(&format!(
                     "[TIMING] ACCUMULATOR_RESET old={:.2}ms {:?}->{:?}", 
                     old_acc, prev_state, state
@@ -563,6 +558,14 @@ impl RustballGame {
     /// Retorna o estado atual para renderização (com extrapolação futura)
     /// 
     /// Retorna um objeto JS com todas as informações para desenhar
+    /// 
+    /// O RenderState contém:
+    /// - Entidades extrapoladas (para renderização suave)
+    /// - Comandos de câmera do script (target_id, smoothing, zoom)
+    /// 
+    /// A câmera em si é controlada pelo JavaScript para:
+    /// - Não ser afetada por rollbacks
+    /// - Ter smoothing suave no render loop
     #[wasm_bindgen]
     pub fn get_render_state(&self) -> RenderState {
         let state = if self.offline_mode {
@@ -571,47 +574,70 @@ impl RustballGame {
             self.network.game_state()
         };
         
-        // Calcula estado extrapolado para renderização suave
+        // Calcula estado extrapolado para renderização suave de entidades
         let base_frames_ahead = (self.extrapolation_ms / 16.666).ceil() as u32;
-        
         let frames_ahead = base_frames_ahead;
         
-        let mut display_state = if frames_ahead > 0 {
+        let display_state = if frames_ahead > 0 {
             if self.offline_mode {
-                // Modo offline: extrapola usando o input atual
                 let mut future_input = FrameInput::new();
                 future_input.set_input(0, GameInput::new(self.local_input));
-                
-                simulate_future_with_script(
-                    state,
-                    &future_input,
-                    frames_ahead,
-                    self.game_script.as_deref(),
-                )
+                simulate_future_with_script(state, &future_input, frames_ahead, self.game_script.as_deref())
             } else {
-                // Modo online: extrapola usando inputs de todos os jogadores
                 let mut future_input = self.network.last_inputs();
-                
-                // Sobrescreve apenas o input do jogador local (que é tempo-real)
                 let local_handle = self.network.local_player_handle().unwrap_or(0);
                 future_input.set_input(local_handle, GameInput::new(self.local_input));
-                
-                simulate_future_with_script(
-                    state,
-                    &future_input,
-                    frames_ahead,
-                    self.game_script.as_deref(),
-                )
+                simulate_future_with_script(state, &future_input, frames_ahead, self.game_script.as_deref())
             }
         } else {
             state.clone()
         };
         
-        // IMPORTANTE: Aplica configurações de câmera locais (não sincronizadas)
-        // O zoom é uma preferência visual do cliente, não deve ser sincronizada
-        display_state.camera.zoom = self.game_state.camera.zoom;
+        // Cria RenderState com entidades extrapoladas
+        // mas comandos de câmera do estado REAL (não extrapolado)
+        RenderState::from_game_state_with_camera(&display_state, &state.camera, self.game_state.camera.zoom)
+    }
+    
+    /// Retorna posição REAL (não extrapolada) de uma entidade pelo ID
+    /// Útil para a câmera seguir a posição física real sem jitter
+    #[wasm_bindgen]
+    pub fn get_entity_real_position(&self, entity_id: u32) -> Option<Vec<f32>> {
+        let state = if self.offline_mode {
+            &self.game_state
+        } else {
+            self.network.game_state()
+        };
         
-        RenderState::from_game_state(&display_state)
+        state.entities.iter()
+            .find(|e| e.id == entity_id)
+            .map(|e| vec![e.pos.x, e.pos.y])
+    }
+    
+    /// Retorna o ID da entidade controlada pelo jogador LOCAL
+    /// Cada cliente tem seu próprio local_player, então isso retorna valores diferentes
+    /// para cada cliente conectado.
+    #[wasm_bindgen]
+    pub fn get_local_player_entity_id(&self) -> i32 {
+        let state = if self.offline_mode {
+            &self.game_state
+        } else {
+            self.network.game_state()
+        };
+        
+        let local_index = if self.offline_mode {
+            Some(0) // Offline sempre é player 0
+        } else {
+            self.network.local_player_handle().map(|h| h as usize)
+        };
+        
+        if let Some(index) = local_index {
+            state.entities.iter()
+                .find(|e| e.controller_id == Some(index))
+                .map(|e| e.id as i32)
+                .unwrap_or(-1)
+        } else {
+            -1
+        }
     }
 
     /// Retorna o tick atual
@@ -762,15 +788,15 @@ pub struct RenderState {
     /// Tick atual
     tick: u32,
     
-    /// Estado da câmera
-    camera_x: f32,
-    camera_y: f32,
-    camera_zoom: f32,
+    /// Comandos de câmera do script (para o JS implementar)
+    camera_target_id: i32,      // ID da entidade para seguir (-1 = modo estático)
+    camera_smoothing: f32,      // Velocidade de interpolação (0.0-1.0)
+    camera_zoom: f32,           // Nível de zoom
 }
 
 impl RenderState {
-    /// Cria um RenderState a partir do GameState
-    pub fn from_game_state(state: &GameState) -> Self {
+    /// Cria um RenderState a partir do GameState com câmera customizada
+    pub fn from_game_state_with_camera(state: &GameState, camera: &crate::game_state::Camera, local_zoom: f32) -> Self {
         use crate::entity::Shape;
         
         let count = state.entities.len();
@@ -791,19 +817,18 @@ impl RenderState {
             positions.push(entity.pos.y);
             rotations.push(entity.rotation);
             
-            // Extrai dimensões baseado na Shape
             match &entity.shape {
                 Shape::Circle { radius } => {
                     radii.push(*radius);
                     widths.push(radius * 2.0);
                     heights.push(radius * 2.0);
-                    shape_types.push(0); // Circle
+                    shape_types.push(0);
                 }
                 Shape::Box { width, height } => {
                     radii.push(entity.bounding_radius());
                     widths.push(*width);
                     heights.push(*height);
-                    shape_types.push(1); // Box
+                    shape_types.push(1);
                 }
             }
             
@@ -824,10 +849,15 @@ impl RenderState {
             border_colors,
             controller_ids,
             tick: state.tick,
-            camera_x: state.camera.x,
-            camera_y: state.camera.y,
-            camera_zoom: state.camera.zoom,
+            camera_target_id: camera.target_id,
+            camera_smoothing: camera.smoothing,
+            camera_zoom: local_zoom,
         }
+    }
+    
+    /// Cria um RenderState a partir do GameState (usa câmera do próprio state)
+    pub fn from_game_state(state: &GameState) -> Self {
+        Self::from_game_state_with_camera(state, &state.camera, state.camera.zoom)
     }
 }
 
@@ -973,16 +1003,16 @@ impl RenderState {
         self.controller_ids.clone()
     }
     
-    /// Posição X da câmera
+    /// ID da entidade que a câmera deve seguir (-1 = modo estático)
     #[wasm_bindgen]
-    pub fn camera_x(&self) -> f32 {
-        self.camera_x
+    pub fn camera_target_id(&self) -> i32 {
+        self.camera_target_id
     }
     
-    /// Posição Y da câmera
+    /// Velocidade de interpolação da câmera (0.0-1.0)
     #[wasm_bindgen]
-    pub fn camera_y(&self) -> f32 {
-        self.camera_y
+    pub fn camera_smoothing(&self) -> f32 {
+        self.camera_smoothing
     }
     
     /// Zoom da câmera (1.0 = padrão)

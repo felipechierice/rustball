@@ -16,6 +16,7 @@ use ggrs::{
     SessionBuilder, SessionState,
 };
 use matchbox_socket::{PeerId, WebRtcSocket, WebRtcSocketBuilder, RtcIceServerConfig};
+use uuid::Uuid;
 
 // Função auxiliar para logging no console do navegador
 fn log(s: &str) {
@@ -47,15 +48,11 @@ pub enum ConnectionState {
     Disconnected,
     /// Conectando ao servidor de sinalização
     Connecting,
-    /// Aguardando peer (host roda o jogo sozinho)
-    WaitingForPeer,
-    /// Estabelecendo conexão P2P
-    EstablishingP2P,
-    /// Host enviando estado do jogo para o peer (late join sync)
-    SendingGameState,
-    /// Peer recebendo estado do jogo do host (late join sync)
-    ReceivingGameState,
-    /// Sincronizando com peer (GGRS handshake)
+    /// No lobby aguardando mais jogadores (host espera para iniciar)
+    InLobby,
+    /// Host iniciou o jogo, preparando estado
+    StartingGame,
+    /// Sincronizando com peers (GGRS handshake)
     Synchronizing,
     /// Conectado e jogando
     Connected,
@@ -140,6 +137,38 @@ impl Default for PeerSpawnConfig {
     }
 }
 
+/// Informações de um jogador no lobby
+#[derive(Debug, Clone)]
+pub struct LobbyPlayer {
+    /// PeerId do jogador (None para o host local)
+    pub peer_id: Option<PeerId>,
+    /// Índice do jogador (0 = host, 1+ = peers por ordem de entrada)
+    pub player_index: usize,
+    /// Nome do jogador
+    pub username: String,
+    /// Time atribuído (0 = vermelho, 1 = azul)
+    pub team: u8,
+    /// Se está pronto para jogar
+    pub ready: bool,
+}
+
+/// Tipos de mensagem do protocolo de lobby
+#[repr(u8)]
+pub enum LobbyMessageType {
+    /// Estado do jogo (já existia)
+    GameState = 0x01,
+    /// Peer quer entrar no lobby
+    LobbyJoin = 0x02,
+    /// Host aceita peer no lobby
+    LobbyAck = 0x03,
+    /// Atualização da lista de jogadores
+    LobbyUpdate = 0x04,
+    /// Host inicia a partida
+    GameStart = 0x05,
+    /// Peer sai do lobby
+    LobbyLeave = 0x06,
+}
+
 /// Gerenciador de rede com Matchbox
 pub struct NetworkManager {
     /// Socket WebRTC
@@ -169,24 +198,14 @@ pub struct NetworkManager {
     /// Canal para receber mensagens de erro
     error_message: Option<String>,
     
-    /// Número de jogadores esperados (deprecado, usar game_state.entities)
-    _num_players: usize,
-    
     /// Se somos o "host" (player 0) - definido baseado em quem criou a sala
     is_host: bool,
     
     /// Se criamos a sala (vs entrar em sala existente)
-    /// Isso garante que o criador seja sempre o host, independente de IDs do WebRTC
     is_room_creator: bool,
     
-    /// PeerId do peer remoto (para enviar mensagens)
-    remote_peer_id: Option<PeerId>,
-    
-    /// Buffer para receber estado do jogo (late join)
-    pending_game_state: Option<Vec<u8>>,
-    
-    /// Se já enviamos o estado do jogo para o peer
-    game_state_sent: bool,
+    /// Jogadores no lobby (incluindo o host local)
+    lobby_players: Vec<LobbyPlayer>,
     
     /// Dimensões do campo (carregadas do mapa)
     field_width: f32,
@@ -204,24 +223,14 @@ pub struct NetworkManager {
     /// Script de lógica do jogo (Rhai)
     game_script: Option<String>,
     
-    /// Configuração de spawn para peers (late join)
+    /// Configuração de spawn para peers (extraída do mapa)
     peer_spawn_config: PeerSpawnConfig,
     
     /// Flag para indicar se já processamos o primeiro frame online
     first_frame_processed: bool,
     
-    /// Último tick recebido do host (para peers se sincronizarem)
-    /// O host usa isso para enviar seu tick, peers usam para comparar
-    #[allow(dead_code)]
-    host_tick_reference: u32,
-    
-    /// Contador para envio periódico de sync (host envia a cada N ticks)
-    #[allow(dead_code)]
-    sync_send_counter: u32,
-    
-    /// Diferença de ticks detectada (positivo = peer atrasado, negativo = peer adiantado)
-    #[allow(dead_code)]
-    tick_drift: i32,
+    /// Flag para indicar se já enviamos LobbyJoin (evita duplicatas)
+    lobby_join_sent: bool,
 }
 
 impl Default for NetworkManager {
@@ -245,23 +254,18 @@ impl NetworkManager {
             walls: FieldWalls::new(),
             last_inputs: FrameInput::new(),
             error_message: None,
-            _num_players: 2, // Deprecado
             is_host: false,
             is_room_creator: false,
-            remote_peer_id: None,
-            pending_game_state: None,
-            game_state_sent: false,
+            lobby_players: Vec::new(),
             field_width,
             field_height,
             local_username: String::from("Player"),
             net_stats: NetworkStats::default(),
-            ggrs_input_delay: 0, // Sem delay adicional por padrão
+            ggrs_input_delay: 0,
             game_script: None,
             peer_spawn_config: PeerSpawnConfig::default(),
             first_frame_processed: false,
-            host_tick_reference: 0,
-            sync_send_counter: 0,
-            tick_drift: 0,
+            lobby_join_sent: false,
         }
     }
     
@@ -300,7 +304,21 @@ impl NetworkManager {
     /// * `room_id` - ID da sala para matchmaking
     pub async fn create_room(&mut self, signaling_url: &str, room_id: &str) -> Result<(), String> {
         self.is_room_creator = true;
-        self.connect_internal(signaling_url, room_id).await
+        self.is_host = true;
+        self.local_handle = Some(0); // Host é sempre player 0
+        self.connect_internal(signaling_url, room_id).await?;
+        
+        // Host se adiciona como primeiro jogador no lobby
+        self.lobby_players.clear();
+        self.lobby_players.push(LobbyPlayer {
+            peer_id: None, // Host não tem PeerId para si mesmo
+            player_index: 0,
+            username: self.local_username.clone(),
+            team: 0, // Host começa no time vermelho
+            ready: true,
+        });
+        
+        Ok(())
     }
     
     /// Entra em uma sala existente (somos o peer)
@@ -310,81 +328,77 @@ impl NetworkManager {
     /// * `room_id` - ID da sala para matchmaking
     pub async fn join_room(&mut self, signaling_url: &str, room_id: &str) -> Result<(), String> {
         self.is_room_creator = false;
+        self.is_host = false;
+        self.lobby_players.clear();
+        self.lobby_join_sent = false; // Reset flag para nova tentativa de join
         self.connect_internal(signaling_url, room_id).await
     }
 
     /// Conecta ao servidor de sinalização (método interno)
-    /// 
-    /// # Arguments
-    /// * `signaling_url` - URL do servidor de sinalização (ex: "wss://matchbox.example.com/rustball")
-    /// * `room_id` - ID da sala para matchmaking
     async fn connect_internal(&mut self, signaling_url: &str, room_id: &str) -> Result<(), String> {
         self.state = ConnectionState::Connecting;
         
-        // Constrói URL com room ID
         let full_url = format!("{}/{}", signaling_url, room_id);
         
         // Configura servidores ICE (STUN/TURN) para atravessar NAT
-        // STUN é suficiente para a maioria dos casos, TURN é necessário para NATs simétricos
         let ice_config = RtcIceServerConfig {
             urls: vec![
-                // Servidores STUN públicos do Google
                 "stun:stun.l.google.com:19302".to_string(),
                 "stun:stun1.l.google.com:19302".to_string(),
                 "stun:stun2.l.google.com:19302".to_string(),
                 "stun:stun3.l.google.com:19302".to_string(),
                 "stun:stun4.l.google.com:19302".to_string(),
-                // Outros servidores STUN públicos como fallback
                 "stun:stun.stunprotocol.org:3478".to_string(),
-                "stun:stun.voip.blackberry.com:3478".to_string(),
             ],
             username: None,
             credential: None,
         };
         
-        // Cria o socket WebRTC usando o builder com configuração ICE
         let (socket, loop_fut) = WebRtcSocketBuilder::new(&full_url)
             .ice_server(ice_config)
             .add_reliable_channel()
             .build();
         
-        // O loop do socket precisa rodar em background
         wasm_bindgen_futures::spawn_local(async move {
             let _ = loop_fut.await;
         });
         
         self.socket = Some(socket);
-        self.state = ConnectionState::WaitingForPeer;
+        self.state = ConnectionState::InLobby;
         
         Ok(())
     }
     
-    /// Conecta ao servidor de sinalização (método legado - assume criação de sala)
+    /// Conecta ao servidor de sinalização (método legado)
     /// @deprecated Use create_room ou join_room
     pub async fn connect(&mut self, signaling_url: &str, room_id: &str) -> Result<(), String> {
-        // Por compatibilidade, assume que quem chama connect é o criador
         self.create_room(signaling_url, room_id).await
+    }
+    
+    /// Retorna a lista de jogadores no lobby (para UI)
+    pub fn get_lobby_players(&self) -> &[LobbyPlayer] {
+        &self.lobby_players
+    }
+    
+    /// Retorna o número de jogadores no lobby
+    pub fn lobby_player_count(&self) -> usize {
+        self.lobby_players.len()
     }
 
     /// Atualiza o estado da rede (deve ser chamado a cada frame)
     pub fn update(&mut self) -> ConnectionState {
-        // Se estamos sincronizando ou conectados, precisamos pollar a sessão GGRS
-        // (o socket foi movido para dentro da sessão)
+        // Se em jogo (sincronizando ou conectado), processa GGRS
         if self.state == ConnectionState::Synchronizing || self.state == ConnectionState::Connected {
             if let Some(session) = &mut self.session {
-                // Poll da sessão GGRS para processar mensagens de rede
                 session.poll_remote_clients();
                 
                 if self.state == ConnectionState::Synchronizing {
                     if matches!(session.current_state(), SessionState::Running) {
                         self.state = ConnectionState::Connected;
-                        // LOG ESTRATÉGICO: Momento exato da transição para Connected
-                        log(&format!("[TIMING] CONNECTED! t={:.2}ms tick={} is_host={}", 
-                            now_ms(), self.game_state.tick, self.is_host));
+                        log(&format!("[LOBBY] Game started! {} players", self.lobby_players.len()));
                     }
                 }
                 
-                // Verifica se a sessão GGRS detectou desconexão
                 if self.state == ConnectionState::Connected {
                     match session.current_state() {
                         SessionState::Running => {}
@@ -404,116 +418,446 @@ impl NetworkManager {
             None => return self.state,
         };
 
-        // Processa atualizações de peers
         socket.update_peers();
-
-        // Verifica novos peers conectados
-        let connected_peers: Vec<PeerId> = socket
-            .connected_peers()
-            .collect();
+        
+        // Processa novas conexões e mensagens
+        let connected_peers: Vec<PeerId> = socket.connected_peers().collect();
 
         match self.state {
-            ConnectionState::WaitingForPeer => {
-                if !connected_peers.is_empty() {
-                    self.state = ConnectionState::EstablishingP2P;
-                    
-                    // Host é quem CRIOU a sala, não baseado em IDs do WebRTC
-                    // Isso garante que o criador sempre seja player 0 (vermelho)
-                    self.is_host = self.is_room_creator;
-                    self.remote_peer_id = Some(connected_peers[0]);
-                    
-                    // LOG ESTRATÉGICO: Momento do P2P estabelecido
-                    log(&format!("[TIMING] P2P_ESTABLISHED t={:.2}ms is_host={} is_room_creator={}", 
-                        now_ms(), self.is_host, self.is_room_creator));
-                    
-                    // Passa para a fase de sincronização de estado
-                    if self.is_host {
-                        // HOST: Adiciona o jogador 2 (peer) antes de enviar o estado
-                        self.spawn_player_for_peer();
-                        
-                        // CRÍTICO: Reseta o tick para 0 para sincronização perfeita
-                        self.game_state.tick = 0;
-                        
-                        self.state = ConnectionState::SendingGameState;
-                        self.game_state_sent = false;
-                    } else {
-                        self.state = ConnectionState::ReceivingGameState;
-                        self.pending_game_state = None;
-                    }
-                }
-            }
-            ConnectionState::SendingGameState => {
-                // Host envia o estado atual do jogo para o peer
-                if !self.game_state_sent {
-                    if let Some(remote_id) = self.remote_peer_id {
-                        let state_bytes = self.game_state.serialize();
-                        
-                        // Protocolo: [MSG_TYPE:1][TICK:4][STATE_LEN:4][STATE:...]
-                        let mut message = Vec::with_capacity(9 + state_bytes.len());
-                        message.push(0x01); // MSG_TYPE: GameState sync
-                        message.extend_from_slice(&(self.game_state.tick as u32).to_le_bytes());
-                        message.extend_from_slice(&(state_bytes.len() as u32).to_le_bytes());
-                        message.extend_from_slice(&state_bytes);
-                        
-                        // Envia via canal confiável do Matchbox
-                        socket.send(message.into_boxed_slice(), remote_id);
-                        
-                        // LOG ESTRATÉGICO: Host enviou estado e vai iniciar GGRS
-                        log(&format!("[TIMING] HOST_SENT_STATE t={:.2}ms tick={}", now_ms(), self.game_state.tick));
-                        
-                        self.game_state_sent = true;
-                        
-                        // Host inicia GGRS imediatamente após enviar o estado
-                        if let Err(_e) = self.start_session(vec![remote_id]) {
-                            self.state = ConnectionState::Error;
-                        } else {
-                            // LOG ESTRATÉGICO: Host iniciou sessão GGRS
-                            log(&format!("[TIMING] HOST_GGRS_STARTED t={:.2}ms", now_ms()));
-                            self.state = ConnectionState::Synchronizing;
-                        }
-                        return self.state;
-                    }
-                }
-            }
-            ConnectionState::ReceivingGameState => {
-                // Peer aguarda receber o estado do jogo do host
+            ConnectionState::InLobby => {
+                // Processa mensagens recebidas
                 for (peer_id, message) in socket.receive() {
-                    if message.len() >= 9 && message[0] == 0x01 {
-                        // MSG_TYPE: GameState sync
-                        let tick = u32::from_le_bytes([message[1], message[2], message[3], message[4]]);
-                        let state_len = u32::from_le_bytes([message[5], message[6], message[7], message[8]]) as usize;
-                        
-                        if message.len() >= 9 + state_len {
-                            let state_bytes = &message[9..9 + state_len];
-                            self.game_state = GameState::deserialize(state_bytes);
-                            
-                            // LOG ESTRATÉGICO: Peer recebeu estado
-                            log(&format!("[TIMING] PEER_RECEIVED_STATE t={:.2}ms tick={}", now_ms(), tick));
-                            
-                            // Peer inicia GGRS imediatamente após receber o estado
-                            if let Err(_e) = self.start_session(vec![peer_id]) {
-                                self.state = ConnectionState::Error;
-                            } else {
-                                // LOG ESTRATÉGICO: Peer iniciou sessão GGRS
-                                log(&format!("[TIMING] PEER_GGRS_STARTED t={:.2}ms", now_ms()));
-                                self.state = ConnectionState::Synchronizing;
+                    if message.is_empty() { continue; }
+                    
+                    match message[0] {
+                        0x02 => { // LobbyJoin
+                            if self.is_host {
+                                self.handle_lobby_join(peer_id, &message);
                             }
-                            return self.state;
                         }
+                        0x03 => { // LobbyAck
+                            if !self.is_host {
+                                self.handle_lobby_ack(&message);
+                            }
+                        }
+                        0x04 => { // LobbyUpdate
+                            if !self.is_host {
+                                self.handle_lobby_update(&message);
+                            }
+                        }
+                        0x05 => { // GameStart
+                            if !self.is_host {
+                                self.handle_game_start(peer_id, &message);
+                            }
+                        }
+                        _ => {}
                     }
                 }
-            }
-            ConnectionState::Connected => {
-                // Verifica desconexões
-                if connected_peers.is_empty() {
-                    self.state = ConnectionState::Disconnected;
-                    self.session = None;
+                
+                // Peer envia LobbyJoin quando conecta ao host (apenas uma vez)
+                if !self.is_host && !connected_peers.is_empty() && !self.lobby_join_sent {
+                    self.lobby_join_sent = true; // Marca ANTES de enviar para evitar race condition
+                    self.send_lobby_join(&connected_peers[0]);
                 }
+                
+                // Host detecta novos peers (já tratado via mensagem LobbyJoin)
+            }
+            ConnectionState::StartingGame => {
+                // Estado intermediário enquanto todos recebem GameStart
+                // A transição para Synchronizing acontece em start_game_internal
             }
             _ => {}
         }
 
         self.state
+    }
+    
+    /// Host: processa um peer querendo entrar no lobby
+    fn handle_lobby_join(&mut self, peer_id: PeerId, message: &[u8]) {
+        if message.len() < 2 { return; }
+        
+        // IDEMPOTÊNCIA: Verifica se este peer já está no lobby
+        // Isso evita o bug de "ghost player" quando o peer envia múltiplos LobbyJoin
+        if let Some(existing_player) = self.lobby_players.iter().find(|p| p.peer_id == Some(peer_id)) {
+            log(&format!("[LOBBY] Ignoring duplicate LobbyJoin from peer {:?} (already player {})", 
+                peer_id, existing_player.player_index));
+            // Re-envia LobbyAck caso o peer não tenha recebido da primeira vez
+            self.send_lobby_ack(peer_id, existing_player.player_index, existing_player.team);
+            return;
+        }
+        
+        let username_len = message[1] as usize;
+        let username = if message.len() >= 2 + username_len {
+            String::from_utf8_lossy(&message[2..2 + username_len]).to_string()
+        } else {
+            "Player".to_string()
+        };
+        
+        // Atribui índice e time
+        let player_index = self.lobby_players.len();
+        let team = (player_index % 2) as u8; // Alterna times
+        
+        // Adiciona ao lobby
+        self.lobby_players.push(LobbyPlayer {
+            peer_id: Some(peer_id),
+            player_index,
+            username: username.clone(),
+            team,
+            ready: true,
+        });
+        
+        log(&format!("[LOBBY] Player {} joined: {} (team {})", player_index, username, team));
+        
+        // Armazena mapeamento de PeerId -> handle
+        self.peer_handles.insert(peer_id, player_index);
+        
+        // Envia LobbyAck para o novo peer
+        self.send_lobby_ack(peer_id, player_index, team);
+        
+        // Envia LobbyUpdate para todos os peers
+        self.broadcast_lobby_update();
+    }
+    
+    /// Peer: processa confirmação de entrada no lobby
+    fn handle_lobby_ack(&mut self, message: &[u8]) {
+        if message.len() < 4 { return; }
+        
+        let player_index = message[1] as usize;
+        let team = message[2];
+        let total_players = message[3] as usize;
+        
+        self.local_handle = Some(player_index);
+        
+        // Reconstrói lista do lobby (será atualizada pelo LobbyUpdate)
+        self.lobby_players.clear();
+        for i in 0..total_players {
+            self.lobby_players.push(LobbyPlayer {
+                peer_id: None, // Não sabemos os PeerIds dos outros
+                player_index: i,
+                username: if i == player_index { self.local_username.clone() } else { format!("Player {}", i) },
+                team: (i % 2) as u8,
+                ready: true,
+            });
+        }
+        
+        log(&format!("[LOBBY] Joined as player {} (team {}), {} players total", player_index, team, total_players));
+    }
+    
+    /// Peer: atualiza lista do lobby
+    fn handle_lobby_update(&mut self, message: &[u8]) {
+        if message.len() < 2 { return; }
+        
+        let num_players = message[1] as usize;
+        let mut offset = 2;
+        
+        self.lobby_players.clear();
+        
+        for i in 0..num_players {
+            if offset >= message.len() { break; }
+            
+            let username_len = message[offset] as usize;
+            offset += 1;
+            
+            let username = if offset + username_len <= message.len() {
+                String::from_utf8_lossy(&message[offset..offset + username_len]).to_string()
+            } else {
+                format!("Player {}", i)
+            };
+            offset += username_len;
+            
+            let team = if offset < message.len() { message[offset] } else { (i % 2) as u8 };
+            offset += 1;
+            
+            self.lobby_players.push(LobbyPlayer {
+                peer_id: None,
+                player_index: i,
+                username,
+                team,
+                ready: true,
+            });
+        }
+        
+        log(&format!("[LOBBY] Update: {} players", self.lobby_players.len()));
+    }
+    
+    /// Peer: recebe comando de início do jogo
+    fn handle_game_start(&mut self, host_peer_id: PeerId, message: &[u8]) {
+        if message.len() < 10 { return; }
+        
+        // Parse: [0x05][num_players:1][tick:4][state_len:4][state:...][peer_mappings...]
+        let num_players = message[1] as usize;
+        let tick = u32::from_le_bytes([message[2], message[3], message[4], message[5]]);
+        let state_len = u32::from_le_bytes([message[6], message[7], message[8], message[9]]) as usize;
+        
+        if message.len() >= 10 + state_len {
+            let state_bytes = &message[10..10 + state_len];
+            self.game_state = GameState::deserialize(state_bytes);
+            
+            // Parse peer mappings: [player_index:1][peer_id:16 bytes] para cada peer
+            let mut offset = 10 + state_len;
+            self.peer_handles.clear();
+            
+            // O remetente da mensagem é o host (player 0)
+            self.peer_handles.insert(host_peer_id, 0);
+            
+            // Atualiza lobby_players com o peer_id do host
+            if let Some(host_player) = self.lobby_players.iter_mut().find(|p| p.player_index == 0) {
+                host_player.peer_id = Some(host_peer_id);
+            }
+            log(&format!("[LOBBY] Mapped HOST player 0 -> peer {:?}", host_peer_id));
+            
+            // Parse os outros mapeamentos (peers que não são o host)
+            while offset + 17 <= message.len() {
+                let player_index = message[offset] as usize;
+                offset += 1;
+                
+                // Reconstrói PeerId a partir dos 16 bytes do UUID
+                let uuid_bytes: [u8; 16] = message[offset..offset + 16].try_into().unwrap_or([0; 16]);
+                let uuid = Uuid::from_bytes(uuid_bytes);
+                let peer_id = PeerId(uuid);
+                offset += 16;
+                
+                // Mapeia peer_id -> player_index
+                self.peer_handles.insert(peer_id, player_index);
+                
+                // Atualiza lobby_players com o peer_id correto
+                if let Some(player) = self.lobby_players.iter_mut().find(|p| p.player_index == player_index) {
+                    player.peer_id = Some(peer_id);
+                }
+                
+                log(&format!("[LOBBY] Mapped player {} -> peer {:?}", player_index, peer_id));
+            }
+            
+            log(&format!("[LOBBY] Game starting! tick={}, {} players, {} peer mappings", 
+                tick, num_players, self.peer_handles.len()));
+            
+            // Inicia sessão GGRS usando lobby_players como fonte da verdade
+            if let Err(e) = self.start_session_as_peer(num_players) {
+                log(&format!("[ERROR] Failed to start GGRS session: {:?}", e));
+                self.state = ConnectionState::Error;
+            } else {
+                self.state = ConnectionState::Synchronizing;
+            }
+        }
+    }
+    
+    /// Host: envia LobbyJoin (peer -> host)
+    fn send_lobby_join(&mut self, host_peer_id: &PeerId) {
+        let socket = match &mut self.socket {
+            Some(s) => s,
+            None => return,
+        };
+        
+        let username_bytes = self.local_username.as_bytes();
+        let mut message = Vec::with_capacity(2 + username_bytes.len());
+        message.push(0x02); // LobbyJoin
+        message.push(username_bytes.len() as u8);
+        message.extend_from_slice(username_bytes);
+        
+        socket.send(message.into_boxed_slice(), *host_peer_id);
+        log(&format!("[LOBBY] Sent join request to host"));
+    }
+    
+    /// Host: envia LobbyAck (host -> peer)
+    fn send_lobby_ack(&mut self, peer_id: PeerId, player_index: usize, team: u8) {
+        let socket = match &mut self.socket {
+            Some(s) => s,
+            None => return,
+        };
+        
+        let message = vec![
+            0x03, // LobbyAck
+            player_index as u8,
+            team,
+            self.lobby_players.len() as u8,
+        ];
+        
+        socket.send(message.into_boxed_slice(), peer_id);
+    }
+    
+    /// Host: envia LobbyUpdate para todos os peers
+    fn broadcast_lobby_update(&mut self) {
+        let socket = match &mut self.socket {
+            Some(s) => s,
+            None => return,
+        };
+        
+        // Formato: [0x04][num_players:1][for each: username_len:1, username:N, team:1]
+        let mut message = vec![0x04, self.lobby_players.len() as u8];
+        
+        for player in &self.lobby_players {
+            let username_bytes = player.username.as_bytes();
+            message.push(username_bytes.len().min(255) as u8);
+            message.extend_from_slice(&username_bytes[..username_bytes.len().min(255)]);
+            message.push(player.team);
+        }
+        
+        let message_box = message.into_boxed_slice();
+        
+        // Envia para todos os peers (não para si mesmo)
+        for player in &self.lobby_players {
+            if let Some(peer_id) = player.peer_id {
+                socket.send(message_box.clone(), peer_id);
+            }
+        }
+    }
+    
+    /// Host: inicia o jogo com todos os jogadores no lobby
+    pub fn start_game(&mut self) -> Result<(), String> {
+        if !self.is_host {
+            return Err("Only host can start the game".to_string());
+        }
+        
+        if self.lobby_players.len() < 1 {
+            return Err("Need at least 1 player to start".to_string());
+        }
+        
+        if self.state != ConnectionState::InLobby {
+            return Err("Can only start from lobby".to_string());
+        }
+        
+        log(&format!("[LOBBY] Starting game with {} players", self.lobby_players.len()));
+        
+        // Cria entidades para todos os jogadores
+        self.spawn_all_players();
+        
+        // Reseta tick para sincronização perfeita
+        self.game_state.tick = 0;
+        
+        // Serializa estado
+        let state_bytes = self.game_state.serialize();
+        
+        // Envia GameStart para todos os peers
+        self.send_game_start(&state_bytes);
+        
+        // Coleta PeerIds dos peers para GGRS
+        let peer_ids: Vec<PeerId> = self.lobby_players.iter()
+            .filter_map(|p| p.peer_id)
+            .collect();
+        
+        // Inicia sessão GGRS como host
+        if let Err(e) = self.start_session_as_host(peer_ids) {
+            self.state = ConnectionState::Error;
+            return Err(format!("Failed to start GGRS: {:?}", e));
+        }
+        
+        self.state = ConnectionState::Synchronizing;
+        Ok(())
+    }
+    
+    /// Host: envia GameStart para todos os peers
+    fn send_game_start(&mut self, state_bytes: &[u8]) {
+        let socket = match &mut self.socket {
+            Some(s) => s,
+            None => return,
+        };
+        
+        // Formato: [0x05][num_players:1][tick:4][state_len:4][state:...][peer_mappings...]
+        // peer_mappings: para cada player (exceto host): [player_index:1][peer_id:16 bytes UUID]
+        let mut message = Vec::with_capacity(10 + state_bytes.len() + self.lobby_players.len() * 17);
+        message.push(0x05); // GameStart
+        message.push(self.lobby_players.len() as u8);
+        message.extend_from_slice(&self.game_state.tick.to_le_bytes());
+        message.extend_from_slice(&(state_bytes.len() as u32).to_le_bytes());
+        message.extend_from_slice(state_bytes);
+        
+        // Adiciona mapeamento de player_index -> peer_id para cada peer (não o host)
+        for player in &self.lobby_players {
+            if let Some(peer_id) = player.peer_id {
+                message.push(player.player_index as u8);
+                message.extend_from_slice(peer_id.0.as_bytes()); // UUID = 16 bytes
+            }
+        }
+        
+        let message_box = message.into_boxed_slice();
+        
+        for player in &self.lobby_players {
+            if let Some(peer_id) = player.peer_id {
+                socket.send(message_box.clone(), peer_id);
+            }
+        }
+        
+        log(&format!("[LOBBY] Sent GameStart to {} peers", self.lobby_players.len() - 1));
+    }
+    
+    /// Cria entidades para todos os jogadores no lobby
+    fn spawn_all_players(&mut self) {
+        use crate::entity::Entity;
+        use crate::math::Vec2;
+        
+        // Remove entidades de jogadores existentes (mas mantém a bola e outras entidades)
+        self.game_state.entities.retain(|e| e.controller_id.is_none());
+        
+        let field_w = self.field_width;
+        let field_h = self.field_height;
+        
+        // Cores dos times
+        let team_colors = [0xE56E56FF, 0x5689E5FF]; // Vermelho, Azul
+        
+        // Spawn positions para cada time (múltiplos jogadores por time)
+        let team0_x = field_w * 0.25; // Time vermelho: lado esquerdo
+        let team1_x = field_w * 0.75; // Time azul: lado direito
+        
+        // Conta jogadores por time para posicionamento vertical
+        let mut team0_count = 0;
+        let mut team1_count = 0;
+        
+        for player in &self.lobby_players {
+            if player.team == 0 { team0_count += 1; }
+            else { team1_count += 1; }
+        }
+        
+        let mut team0_spawned = 0;
+        let mut team1_spawned = 0;
+        
+        for player in &self.lobby_players {
+            let (x, y) = if player.team == 0 {
+                let y = Self::calculate_spawn_y(team0_spawned, team0_count, field_h);
+                team0_spawned += 1;
+                (team0_x, y)
+            } else {
+                let y = Self::calculate_spawn_y(team1_spawned, team1_count, field_h);
+                team1_spawned += 1;
+                (team1_x, y)
+            };
+            
+            let config = &self.peer_spawn_config;
+            
+            // USA next_entity_id para garantir IDs únicos (evita colisão com bola)
+            let entity_id = self.game_state.next_entity_id;
+            self.game_state.next_entity_id += 1;
+            
+            let mut entity = Entity::new_dynamic(
+                entity_id,
+                Vec2::new(x, y),
+                config.radius,
+                config.mass,
+                1 << player.player_index, // c_group único por jogador
+                0xFFFFFFFF, // Colide com tudo
+            );
+            
+            entity.set_controller(player.player_index);
+            entity.set_color(team_colors[player.team as usize]);
+            entity.acceleration = config.acceleration;
+            entity.max_speed = config.max_speed;
+            entity.damping = config.damping;
+            
+            self.game_state.entities.push(entity);
+            
+            log(&format!("[SPAWN] Player {} (entity_id={}) at ({:.0}, {:.0}), team {}", 
+                player.player_index, entity_id, x, y, player.team));
+        }
+    }
+    
+    /// Calcula posição Y para spawn baseado em quantos jogadores no time
+    fn calculate_spawn_y(index: usize, total: usize, field_height: f32) -> f32 {
+        if total == 1 {
+            field_height / 2.0
+        } else {
+            let margin = field_height * 0.15;
+            let available = field_height - 2.0 * margin;
+            margin + (index as f32 / (total - 1) as f32) * available
+        }
     }
 
     /// Define o input delay do GGRS (deve ser chamado ANTES de conectar)
@@ -526,17 +870,14 @@ impl NetworkManager {
         self.ggrs_input_delay
     }
 
-    /// Inicia a sessão GGRS com os peers conectados
-    fn start_session(&mut self, peers: Vec<PeerId>) -> Result<(), GgrsError> {
+    /// Inicia a sessão GGRS como HOST
+    fn start_session_as_host(&mut self, _peers: Vec<PeerId>) -> Result<(), GgrsError> {
         let socket = self.socket.take().ok_or(GgrsError::InvalidRequest {
             info: "No socket available".to_string(),
         })?;
 
-        let local_handle = if self.is_host { 0 } else { 1 };
-        let remote_handle = if self.is_host { 1 } else { 0 };
-
-        // Conta entidades controláveis para determinar número de jogadores
-        let num_players = 2; // Fixo em 2 para P2P (host + peer)
+        let num_players = self.lobby_players.len();
+        self.local_handle = Some(0); // Host é sempre player 0
         
         let mut builder = SessionBuilder::<MatchboxGgrsConfig>::new()
             .with_num_players(num_players)
@@ -546,27 +887,74 @@ impl NetworkManager {
             .expect("Invalid FPS")
             .with_input_delay(self.ggrs_input_delay);
 
-        // Adiciona jogador local
+        // Adiciona jogador local (host = 0)
         builder = builder
-            .add_player(PlayerType::Local, local_handle)
+            .add_player(PlayerType::Local, 0)
             .expect("Failed to add local player");
 
-        // Adiciona jogador remoto usando PeerId diretamente
-        builder = builder
-            .add_player(PlayerType::Remote(peers[0]), remote_handle)
-            .expect("Failed to add remote player");
+        // Adiciona jogadores remotos
+        for player in &self.lobby_players {
+            if let Some(peer_id) = player.peer_id {
+                builder = builder
+                    .add_player(PlayerType::Remote(peer_id), player.player_index)
+                    .expect("Failed to add remote player");
+            }
+        }
 
-        // Armazena mapeamentos
-        self.local_handle = Some(local_handle);
-        self.peer_handles.insert(peers[0], remote_handle);
-
-        // Cria a sessão P2P usando o WebRtcSocket como NonBlockingSocket
         let session = builder.start_p2p_session(socket)?;
-
         self.session = Some(session);
-        // NÃO resetar game_state aqui! O estado já foi sincronizado via late join
-        // self.game_state = GameState::new(); // REMOVIDO - mantém estado transferido
 
+        log(&format!("[GGRS] Host started session with {} players", num_players));
+        Ok(())
+    }
+    
+    /// Inicia a sessão GGRS como PEER
+    /// Usa self.lobby_players como fonte da verdade (sincronizado via GameStart)
+    fn start_session_as_peer(&mut self, num_players: usize) -> Result<(), GgrsError> {
+        let socket = self.socket.take().ok_or(GgrsError::InvalidRequest {
+            info: "No socket available".to_string(),
+        })?;
+
+        let local_handle = self.local_handle.ok_or(GgrsError::InvalidRequest {
+            info: "No local handle assigned".to_string(),
+        })?;
+        
+        let mut builder = SessionBuilder::<MatchboxGgrsConfig>::new()
+            .with_num_players(num_players)
+            .with_max_prediction_window(12)
+            .expect("Invalid prediction window")
+            .with_fps(60)
+            .expect("Invalid FPS")
+            .with_input_delay(self.ggrs_input_delay);
+
+        // Itera sobre lobby_players (fonte da verdade) - igual ao host
+        for player in &self.lobby_players {
+            if player.player_index == local_handle {
+                // Sou eu - adiciona como Local
+                builder = builder
+                    .add_player(PlayerType::Local, player.player_index)
+                    .expect("Failed to add local player");
+                log(&format!("[GGRS] Added LOCAL player {}", player.player_index));
+            } else if let Some(peer_id) = player.peer_id {
+                // Outro jogador com PeerId conhecido - adiciona como Remote
+                builder = builder
+                    .add_player(PlayerType::Remote(peer_id), player.player_index)
+                    .expect("Failed to add remote player");
+                log(&format!("[GGRS] Added REMOTE player {} -> {:?}", player.player_index, peer_id));
+            } else {
+                // Não deveria acontecer - todos os peer_ids devem estar preenchidos
+                log(&format!("[ERROR] Player {} has no peer_id!", player.player_index));
+                return Err(GgrsError::InvalidRequest {
+                    info: format!("Player {} has no peer_id", player.player_index),
+                });
+            }
+        }
+
+        let session = builder.start_p2p_session(socket)?;
+        self.session = Some(session);
+
+        log(&format!("[GGRS] Peer started session as player {} with {} total players", 
+            local_handle, num_players));
         Ok(())
     }
 
@@ -702,40 +1090,6 @@ impl NetworkManager {
     pub fn error_message(&self) -> Option<&str> {
         self.error_message.as_deref()
     }
-    
-    /// Spawna o jogador para o peer que está conectando (late join)
-    /// O host chama isso quando um peer conecta para adicionar a entidade do peer ao estado
-    /// Usa as configurações definidas em `peer_spawn_config`
-    fn spawn_player_for_peer(&mut self) {
-        use crate::entity::Entity;
-        use crate::math::Vec2;
-        
-        let config = &self.peer_spawn_config;
-        
-        // Verifica se entidade com esse controller_id já existe
-        let peer_exists = self.game_state.entities.iter()
-            .any(|e| e.controller_id == Some(config.controller_id));
-        
-        if !peer_exists {
-            let mut peer_entity = Entity::new_dynamic(
-                config.entity_id,
-                Vec2::new(config.x, config.y),
-                config.radius,
-                config.mass,
-                config.c_group,
-                config.c_mask,
-            );
-            peer_entity.set_controller(config.controller_id);
-            peer_entity.set_color(config.color);
-            
-            // Aplica propriedades de física configuradas no mapa
-            peer_entity.acceleration = config.acceleration;
-            peer_entity.max_speed = config.max_speed;
-            peer_entity.damping = config.damping;
-            
-            self.game_state.entities.push(peer_entity);
-        }
-    }
 
     /// Desconecta da sessão
     pub fn disconnect(&mut self) {
@@ -744,10 +1098,9 @@ impl NetworkManager {
         self.state = ConnectionState::Disconnected;
         self.local_handle = None;
         self.peer_handles.clear();
+        self.lobby_players.clear();
         self.error_message = None;
-        self.remote_peer_id = None;
-        self.pending_game_state = None;
-        self.game_state_sent = false;
+        self.first_frame_processed = false;
     }
     
     /// Retorna o ping (RTT) em milissegundos para o peer remoto

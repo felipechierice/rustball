@@ -478,6 +478,59 @@
             accent-color: #00d9ff;
             cursor: pointer;
         }
+
+        /* Lobby styles */
+        #lobby-players-list {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            max-height: 150px;
+            overflow-y: auto;
+        }
+
+        .lobby-player {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 8px 12px;
+            background: #333;
+            border-radius: 5px;
+            border-left: 3px solid #888;
+        }
+
+        .lobby-player.team-0 {
+            border-left-color: #ff4444;
+        }
+
+        .lobby-player.team-1 {
+            border-left-color: #4488ff;
+        }
+
+        .lobby-player.is-you {
+            background: #3a3a3a;
+        }
+
+        .lobby-player-name {
+            flex: 1;
+            font-size: 14px;
+        }
+
+        .lobby-player-badge {
+            font-size: 11px;
+            padding: 2px 6px;
+            border-radius: 3px;
+            background: #555;
+        }
+
+        .lobby-player-badge.host {
+            background: #ffa500;
+            color: #000;
+        }
+
+        .lobby-player-badge.you {
+            background: #00d9ff;
+            color: #000;
+        }
     </style>
 </head>
 <body>
@@ -529,6 +582,17 @@
                 </div>
                 <div class="mp-row" style="margin-top: 10px;">
                     <button class="btn-secondary" id="btn-reset">🔄 Reset Game</button>
+                </div>
+            </div>
+
+            <!-- Seção de lobby (visível quando em lobby) -->
+            <div class="mp-section" id="lobby-section" style="display: none;">
+                <h3>👥 Lobby</h3>
+                <div id="lobby-players-list">
+                    <!-- Players serão listados aqui -->
+                </div>
+                <div class="mp-row" style="margin-top: 10px;">
+                    <button class="btn-primary" id="btn-start-game" style="display: none;">🎮 Começar Partida</button>
                 </div>
             </div>
 

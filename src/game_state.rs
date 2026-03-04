@@ -51,50 +51,10 @@ impl Default for Camera {
     }
 }
 
-impl Camera {
-    /// Atualiza a posição da câmera para seguir uma entidade
-    /// field_width e field_height são usados para fazer clamping
-    /// viewport_width e viewport_height são o tamanho da tela em pixels
-    pub fn update_tracking(&mut self, entities: &[Entity], field_width: f32, field_height: f32, viewport_width: f32, viewport_height: f32) {
-        if self.target_id < 0 {
-            return;
-        }
-        
-        // Encontra a entidade alvo
-        if let Some(target) = entities.iter().find(|e| e.id == self.target_id as u32) {
-            // Aplica suavização (lerp)
-            // smoothing representa a velocidade de follow (0.0 = não segue, 1.0 = instantâneo)
-            let factor = self.smoothing.max(0.0).min(1.0);
-            let target_x = self.x + (target.pos.x - self.x) * factor;
-            let target_y = self.y + (target.pos.y - self.y) * factor;
-            
-            // Calcula a área visível em coordenadas do mundo (considerando zoom)
-            let visible_width = viewport_width / self.zoom;
-            let visible_height = viewport_height / self.zoom;
-            
-            // Se o campo inteiro cabe na tela, centraliza no campo
-            if visible_width >= field_width && visible_height >= field_height {
-                self.x = field_width / 2.0;
-                self.y = field_height / 2.0;
-            } else {
-                // Aplica clamping para não mostrar área fora do campo
-                let half_visible_w = visible_width / 2.0;
-                let half_visible_h = visible_height / 2.0;
-                
-                // Clamp X: câmera não pode ir além das bordas do campo
-                let min_x = half_visible_w.min(field_width / 2.0);
-                let max_x = (field_width - half_visible_w).max(field_width / 2.0);
-                
-                // Clamp Y: câmera não pode ir além das bordas do campo
-                let min_y = half_visible_h.min(field_height / 2.0);
-                let max_y = (field_height - half_visible_h).max(field_height / 2.0);
-                
-                self.x = target_x.clamp(min_x, max_x);
-                self.y = target_y.clamp(min_y, max_y);
-            }
-        }
-    }
-}
+// Camera tracking é feito pelo JavaScript para:
+// - Não ser afetada por rollbacks do GGRS
+// - Ter smoothing suave no render loop (variável, 60-144Hz)
+// - Cada cliente pode ter sua própria câmera
 
 /// Configuração do solver de física (copiada do Stadium para ser serializável)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -727,12 +687,8 @@ pub fn advance_frame_with_script(
         entity.vel *= entity.damping;
     }
     
-    // 6. Atualiza câmera (tracking se configurado)
-    let field_width = state.field.field_width;
-    let field_height = state.field.field_height;
-    let viewport_width = state.camera.viewport_width;
-    let viewport_height = state.camera.viewport_height;
-    state.camera.update_tracking(&state.entities, field_width, field_height, viewport_width, viewport_height);
+    // 6. Câmera: tracking é feito pelo JavaScript (não aqui)
+    // Isso evita problemas com rollback e permite smoothing no render loop
     
     // 7. Processa command buffer (spawns/despawns pendentes)
     state.process_commands();
