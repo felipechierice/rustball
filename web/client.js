@@ -68,6 +68,20 @@ let INPUT_ACTION = 16;
 // Dados visuais do Stadium (carregados dinamicamente)
 let stadiumVisuals = null;
 
+// ==========================================
+// Rendering Constants
+// ==========================================
+const LOCAL_PLAYER_RING_RADIUS_OFFSET = 8;
+const LOCAL_PLAYER_RING_WIDTH = 3;
+const LOCAL_PLAYER_RING_COLOR = 'rgba(255, 255, 255, 0.5)';
+const ENTITY_BORDER_WIDTH = 2;
+const DEFAULT_BORDER_COLOR = 'rgba(0, 0, 0, 0.3)';
+const DIRECTION_INDICATOR_LENGTH_RATIO = 0.8;
+const DIRECTION_INDICATOR_COLOR = 'rgba(0, 0, 0, 0.5)';
+const USERNAME_FONT = 'bold 12px Arial';
+const USERNAME_COLOR = 'rgba(255, 255, 255, 0.8)';
+const USERNAME_OFFSET_Y = 8;
+
 // Cores padrão (serão sobrescritas pelo Stadium)
 let COLORS = {
     background: '#2d5a27',
@@ -877,17 +891,29 @@ function setupInput() {
  * Configura os botões da UI
  */
 function setupUI() {
-    // Detecta se está rodando localmente ou em produção
+    setupMatchboxServers();
+    setupConnectionButtons();
+    setupTabSystem();
+    setupSettingsUI();
+    loadSavedSettings();
+    setupConnectionStatusPolling();
+}
+
+/**
+ * Detecta ambiente e configura lista de servidores Matchbox
+ */
+function setupMatchboxServers() {
     const isLocalhost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-    const currentHost = window.location.hostname;
-    const isVercel = currentHost.includes('vercel.app');
-    
-    // Servidores Matchbox - ordem de prioridade baseada no ambiente
-    // Variável global para uso nas funções de reconexão
+
     window.MATCHBOX_SERVERS = isLocalhost 
         ? ['ws://localhost:3536']
         : ['wss://central-grouse-gradually.ngrok-free.app'];
+}
 
+/**
+ * Configura botões de conexão: fechar modal, join, disconnect, start game, copy, reset
+ */
+function setupConnectionButtons() {
     // Botão fechar modal
     document.getElementById('btn-close-modal').addEventListener('click', () => {
         hideModal();
@@ -934,70 +960,6 @@ function setupUI() {
         
         await attemptJoinRoom(roomId, 0);
     });
-    
-    /**
-     * Tenta entrar em uma sala específica com retry em múltiplos servidores
-     * @param {string} roomId - ID da sala para entrar
-     * @param {number} serverIndex - Índice do servidor atual na tentativa
-     */
-    async function attemptJoinRoom(roomId, serverIndex) {
-        // Guard: impede múltiplas chamadas simultâneas
-        if (isConnecting) {
-            console.warn('[Rustball] Join ignorado: já conectando');
-            return;
-        }
-
-        if (!game || !game.connect) {
-            updateConnectionStatus('❌ WASM não carregado', 'disconnected');
-            return;
-        }
-
-        lockConnectionUI();
-        
-        // Desconecta da sala atual
-        if (game.disconnect) {
-            stopNetworkPolling();
-            game.disconnect();
-        }
-
-        currentRoomId = roomId;
-        document.getElementById('room-id-display').textContent = roomId;
-        
-        const server = window.MATCHBOX_SERVERS[serverIndex];
-        
-        try {
-            updateConnectionStatus(`🟡 Conectando (${server.includes('localhost') ? 'local' : 'online'})...`, 'connecting');
-            
-            // IMPORTANTE: NÃO recarregar stadium nem criar entidades aqui!
-            // O peer vai RECEBER o estado completo do host via late join.
-            // Apenas carregamos o script para que esteja disponível após conexão.
-            await loadGameScript('soccer.rhai');
-            
-            await game.join_room(server, roomId);
-            
-            // Inicia polling de rede independente
-            startNetworkPolling();
-            
-            updateConnectionStatus('🟡 Conectando ao host...', 'connecting');
-            // NÃO desbloqueamos aqui! O join_room() resolveu apenas o signaling WebRTC.
-            // O lobby join (aceite pelo host) acontece de forma assíncrona via polling.
-            // O unlock será feito pelo polling de status ao detectar InLobby/Connected.
-        } catch (e) {
-            console.error(`Erro ao conectar no servidor ${serverIndex}:`, e);
-            updateConnectionStatus('❌ Erro ao conectar', 'disconnected');
-            
-            // Tenta próximo servidor
-            if (serverIndex < window.MATCHBOX_SERVERS.length - 1) {
-                unlockConnectionUI();
-                await attemptJoinRoom(roomId, serverIndex + 1);
-                return;
-            } else {
-                // Todos os servidores falharam — mostra erro
-                updateConnectionStatus(`❌ Não foi possível conectar à sala "${roomId}". Todos servidores falharam. Tente novamente.`, 'disconnected');
-                unlockConnectionUI();
-            }
-        }
-    }
 
     // Botão Copiar Room ID
     document.getElementById('btn-copy-room').addEventListener('click', async () => {
@@ -1038,10 +1000,76 @@ function setupUI() {
             game.start_game();
         }
     });
+}
+    
+/**
+ * Tenta entrar em uma sala específica com retry em múltiplos servidores
+ * @param {string} roomId - ID da sala para entrar
+ * @param {number} serverIndex - Índice do servidor atual na tentativa
+ */
+async function attemptJoinRoom(roomId, serverIndex) {
+    // Guard: impede múltiplas chamadas simultâneas
+    if (isConnecting) {
+        console.warn('[Rustball] Join ignorado: já conectando');
+        return;
+    }
 
-    // Polling para atualizar status de conexão e sincronizar timing
-    // Polling para atualizar status de conexão (só visual, sem reset de timing)
-    // O reset de timing agora é feito de forma síncrona no game loop via poll_network()
+    if (!game || !game.connect) {
+        updateConnectionStatus('❌ WASM não carregado', 'disconnected');
+        return;
+    }
+
+    lockConnectionUI();
+    
+    // Desconecta da sala atual
+    if (game.disconnect) {
+        stopNetworkPolling();
+        game.disconnect();
+    }
+
+    currentRoomId = roomId;
+    document.getElementById('room-id-display').textContent = roomId;
+    
+    const server = window.MATCHBOX_SERVERS[serverIndex];
+    
+    try {
+        updateConnectionStatus(`🟡 Conectando (${server.includes('localhost') ? 'local' : 'online'})...`, 'connecting');
+        
+        // IMPORTANTE: NÃO recarregar stadium nem criar entidades aqui!
+        // O peer vai RECEBER o estado completo do host via late join.
+        // Apenas carregamos o script para que esteja disponível após conexão.
+        await loadGameScript('soccer.rhai');
+        
+        await game.join_room(server, roomId);
+        
+        // Inicia polling de rede independente
+        startNetworkPolling();
+        
+        updateConnectionStatus('🟡 Conectando ao host...', 'connecting');
+        // NÃO desbloqueamos aqui! O join_room() resolveu apenas o signaling WebRTC.
+        // O lobby join (aceite pelo host) acontece de forma assíncrona via polling.
+        // O unlock será feito pelo polling de status ao detectar InLobby/Connected.
+    } catch (e) {
+        console.error(`Erro ao conectar no servidor ${serverIndex}:`, e);
+        updateConnectionStatus('❌ Erro ao conectar', 'disconnected');
+        
+        // Tenta próximo servidor
+        if (serverIndex < window.MATCHBOX_SERVERS.length - 1) {
+            unlockConnectionUI();
+            await attemptJoinRoom(roomId, serverIndex + 1);
+            return;
+        } else {
+            // Todos os servidores falharam — mostra erro
+            updateConnectionStatus(`❌ Não foi possível conectar à sala "${roomId}". Todos servidores falharam. Tente novamente.`, 'disconnected');
+            unlockConnectionUI();
+        }
+    }
+}
+
+/**
+ * Configura polling periódico de status de conexão (visual)
+ */
+function setupConnectionStatusPolling() {
     setInterval(() => {
         if (game && game.connection_state && currentRoomId) {
             const state = game.connection_state();
@@ -1052,7 +1080,6 @@ function setupUI() {
             if (state.includes('Connected')) {
                 updateConnectionStatus('🟢 Conectado! Jogando...', 'connected');
                 hideLobbySection();
-                // Conexão estabelecida — garante que UI esteja desbloqueada
                 if (isConnecting) unlockConnectionUI();
             } else if (state.includes('Synchronizing')) {
                 updateConnectionStatus('🟡 Sincronizando com peer...', 'connecting');
@@ -1063,7 +1090,6 @@ function setupUI() {
                 console.log(`[Client] Detected InLobby state with ${playerCount} players`);
                 updateConnectionStatus(`🟢 No lobby (${playerCount} jogador${playerCount > 1 ? 'es' : ''})`, 'connected');
                 updateLobbyUI();
-                // Entrou no lobby — desbloqueia UI
                 if (isConnecting) {
                     console.log('[Client] Unlocking UI (entered lobby)');
                     unlockConnectionUI();
@@ -1071,7 +1097,6 @@ function setupUI() {
             } else if (state.includes('Connecting')) {
                 updateConnectionStatus('🟡 Conectando...', 'connecting');
             } else if (state.includes('Disconnected')) {
-                // Desconectou — desbloqueia para permitir nova tentativa
                 if (isConnecting) unlockConnectionUI();
             } else if (state.includes('Error')) {
                 updateConnectionStatus('❌ Erro de conexão', 'disconnected');
@@ -1079,27 +1104,28 @@ function setupUI() {
             }
         }
     }, 500);
+}
 
-    // ==========================================
-    // Tab System
-    // ==========================================
+/**
+ * Configura o sistema de abas do modal
+ */
+function setupTabSystem() {
     document.querySelectorAll('.modal-tab').forEach(tab => {
         tab.addEventListener('click', () => {
-            // Remove active de todas as abas
             document.querySelectorAll('.modal-tab').forEach(t => t.classList.remove('active'));
             document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
             
-            // Ativa a aba clicada
             tab.classList.add('active');
             const tabId = tab.dataset.tab;
             document.getElementById(`tab-${tabId}`).classList.add('active');
         });
     });
+}
 
-    // ==========================================
-    // Settings Handlers
-    // ==========================================
-    
+/**
+ * Configura os handlers dos controles de settings (sliders, toggles)
+ */
+function setupSettingsUI() {
     // Extrapolation slider e input
     const extrapolationSlider = document.getElementById('setting-extrapolation');
     const extrapolationValue = document.getElementById('extrapolation-value');
@@ -1183,8 +1209,23 @@ function setupUI() {
         interpolationAlpha = value;
         localStorage.setItem('rustball_interpolation_alpha', value);
     });
+}
 
-    // Load saved settings from localStorage
+/**
+ * Carrega configurações salvas do localStorage e aplica aos controles
+ */
+function loadSavedSettings() {
+    const extrapolationSlider = document.getElementById('setting-extrapolation');
+    const extrapolationValue = document.getElementById('extrapolation-value');
+    const handicapSlider = document.getElementById('setting-handicap');
+    const handicapValue = document.getElementById('handicap-value');
+    const debugInfoToggle = document.getElementById('setting-debug-info');
+    const debugInfoDiv = document.getElementById('debug-info');
+    const interpolationToggle = document.getElementById('setting-interpolation-enabled');
+    const interpolationAlphaRow = document.getElementById('interpolation-alpha-row');
+    const interpolationAlphaSlider = document.getElementById('setting-interpolation-alpha');
+    const interpolationAlphaValueInput = document.getElementById('interpolation-alpha-value');
+
     const savedExtrapolation = localStorage.getItem('rustball_extrapolation');
     if (savedExtrapolation !== null) {
         extrapolationSlider.value = savedExtrapolation;
@@ -1222,7 +1263,7 @@ function setupUI() {
     if (savedInterpolationAlpha !== null) {
         interpolationAlpha = parseFloat(savedInterpolationAlpha);
         interpolationAlphaSlider.value = interpolationAlpha;
-        interpolationAlphaValue.value = interpolationAlpha;
+        interpolationAlphaValueInput.value = interpolationAlpha;
     }
 }
 
@@ -1534,12 +1575,12 @@ function drawPlayer(x, y, radius, team, holdingKick, kickRadius, isLocalPlayer, 
     // Desenha o username abaixo do jogador (apenas para jogadores remotos)
     if (username && !isLocalPlayer) {
         ctx.save();
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
-        ctx.font = 'bold 12px Arial';
+        ctx.fillStyle = USERNAME_COLOR;
+        ctx.font = USERNAME_FONT;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
         
-        const textY = y + radius + 8;
+        const textY = y + radius + USERNAME_OFFSET_Y;
         
         // Texto branco
         ctx.fillText(username, x, textY);
@@ -1577,13 +1618,12 @@ function drawBall(x, y, radius) {
  * @param {number} radius - Raio da entidade
  */
 function drawLocalPlayerIndicator(x, y, radius) {
-    const ringRadius = radius + 8;
-    const ringWidth = 3;
+    const ringRadius = radius + LOCAL_PLAYER_RING_RADIUS_OFFSET;
     
     ctx.beginPath();
     ctx.arc(x, y, ringRadius, 0, Math.PI * 2);
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
-    ctx.lineWidth = ringWidth;
+    ctx.strokeStyle = LOCAL_PLAYER_RING_COLOR;
+    ctx.lineWidth = LOCAL_PLAYER_RING_WIDTH;
     ctx.stroke();
 }
 
@@ -1687,6 +1727,227 @@ function resizeCanvas() {
 }
 
 /**
+ * Processa o fixed-timestep de física: poll de rede + step loop
+ * Retorna o alpha de interpolação (0.0–1.0) para renderização
+ */
+function updatePhysics(deltaTime) {
+    // Poll de rede ANTES do loop de física
+    if (game.poll_network) {
+        const justConnected = game.poll_network();
+        if (justConnected) {
+            accumulator = 0;
+            console.log(`[SYNC] JS accumulator resetado! timestamp: ${Date.now()}`);
+        }
+    }
+    
+    accumulator += deltaTime;
+
+    if (currentState === null) {
+        currentState = captureSnapshot(game);
+    }
+
+    // Processa física em passos fixos de 60Hz
+    while (accumulator >= FIXED_TIMESTEP) {
+        previousState = currentState;
+        
+        game.set_input(inputState);
+        game.update(FIXED_TIMESTEP);
+        
+        currentState = captureSnapshot(game);
+        accumulator -= FIXED_TIMESTEP;
+    }
+
+    return accumulator / FIXED_TIMESTEP;
+}
+
+/**
+ * Renderiza o frame atual com interpolação
+ * @param {number} alpha - Fração de interpolação (0.0–1.0)
+ */
+function renderFrame(alpha) {
+    const fieldWidth = game.field_width();
+    const fieldHeight = game.field_height();
+    const goalWidth = stadiumVisuals?.goal_width || 10;
+    const goalHeight = stadiumVisuals?.goal_height || 140;
+
+    // Limpa e preenche fundo
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = COLORS.background;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Interpola câmera
+    let cameraRenderX, cameraRenderY, cameraRenderZoom;
+    
+    if (previousState && previousState.camera && interpolationEnabled) {
+        const effectiveAlpha = alpha * interpolationAlpha;
+        cameraRenderX = lerp(previousState.camera.x, currentState.camera.x, effectiveAlpha);
+        cameraRenderY = lerp(previousState.camera.y, currentState.camera.y, effectiveAlpha);
+        cameraRenderZoom = lerp(previousState.camera.zoom, currentState.camera.zoom, effectiveAlpha);
+    } else {
+        cameraRenderX = currentState.camera.x;
+        cameraRenderY = currentState.camera.y;
+        cameraRenderZoom = currentState.camera.zoom;
+    }
+    
+    // Aplica transformação da câmera
+    ctx.save();
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    ctx.scale(cameraRenderZoom, cameraRenderZoom);
+    ctx.translate(-cameraRenderX, -cameraRenderY);
+
+    // Desenha campo
+    drawField(fieldWidth, fieldHeight, goalWidth, goalHeight);
+
+    // === PASSADA 1: Desenha indicadores (anéis) por baixo das entidades ===
+    const localPlayerIndex = game.local_player_index ? game.local_player_index() : 0;
+    for (let i = 0; i < currentState.entities.length; i++) {
+        const current = currentState.entities[i];
+        if (current.controllerId === localPlayerIndex) {
+            const previous = (previousState && previousState.entities && previousState.entities[i]) 
+                ? previousState.entities[i] 
+                : current;
+            
+            let renderX, renderY;
+            if (interpolationEnabled) {
+                const effectiveAlpha = alpha * interpolationAlpha;
+                renderX = lerp(previous.x, current.x, effectiveAlpha);
+                renderY = lerp(previous.y, current.y, effectiveAlpha);
+            } else {
+                renderX = current.x;
+                renderY = current.y;
+            }
+            
+            drawLocalPlayerIndicator(renderX, renderY, current.radius);
+            break;
+        }
+    }
+
+    // === PASSADA 2: Desenha todas as entidades ===
+    for (let i = 0; i < currentState.entities.length; i++) {
+        const current = currentState.entities[i];
+        const previous = (previousState && previousState.entities && previousState.entities[i]) 
+            ? previousState.entities[i] 
+            : current;
+        
+        let renderX, renderY, renderRotation;
+        
+        if (interpolationEnabled) {
+            const effectiveAlpha = alpha * interpolationAlpha;
+            renderX = lerp(previous.x, current.x, effectiveAlpha);
+            renderY = lerp(previous.y, current.y, effectiveAlpha);
+            renderRotation = lerpAngle(previous.rotation || 0, current.rotation || 0, effectiveAlpha);
+        } else {
+            renderX = current.x;
+            renderY = current.y;
+            renderRotation = current.rotation || 0;
+        }
+        
+        const colorHex = '#' + ((current.color >>> 8) & 0xFFFFFF).toString(16).padStart(6, '0');
+        const borderColorHex = current.borderColor && current.borderColor !== 0
+            ? '#' + ((current.borderColor >>> 8) & 0xFFFFFF).toString(16).padStart(6, '0')
+            : DEFAULT_BORDER_COLOR;
+        
+        if (current.shapeType === 1) {
+            // === BOX (Retângulo com rotação) ===
+            const w = current.width;
+            const h = current.height;
+            
+            ctx.save();
+            ctx.translate(renderX, renderY);
+            ctx.rotate(renderRotation);
+            
+            ctx.beginPath();
+            ctx.rect(-w / 2, -h / 2, w, h);
+            ctx.fillStyle = colorHex;
+            ctx.fill();
+            
+            ctx.strokeStyle = borderColorHex;
+            ctx.lineWidth = ENTITY_BORDER_WIDTH;
+            ctx.stroke();
+            
+            ctx.restore();
+        } else {
+            // === CIRCLE (padrão) ===
+            if (renderRotation !== 0) {
+                ctx.save();
+                ctx.translate(renderX, renderY);
+                ctx.rotate(renderRotation);
+                
+                ctx.beginPath();
+                ctx.arc(0, 0, current.radius, 0, Math.PI * 2);
+                ctx.fillStyle = colorHex;
+                ctx.fill();
+                
+                ctx.strokeStyle = borderColorHex;
+                ctx.lineWidth = ENTITY_BORDER_WIDTH;
+                ctx.stroke();
+                
+                ctx.beginPath();
+                ctx.moveTo(0, 0);
+                ctx.lineTo(current.radius * DIRECTION_INDICATOR_LENGTH_RATIO, 0);
+                ctx.strokeStyle = DIRECTION_INDICATOR_COLOR;
+                ctx.lineWidth = ENTITY_BORDER_WIDTH;
+                ctx.stroke();
+                
+                ctx.restore();
+            } else {
+                ctx.beginPath();
+                ctx.arc(renderX, renderY, current.radius, 0, Math.PI * 2);
+                ctx.fillStyle = colorHex;
+                ctx.fill();
+                
+                ctx.strokeStyle = borderColorHex;
+                ctx.lineWidth = ENTITY_BORDER_WIDTH;
+                ctx.stroke();
+            }
+        }
+    }
+
+    ctx.restore();
+}
+
+/**
+ * Atualiza o debug overlay e placar na UI
+ */
+function updateDebugOverlay() {
+    // Velocidade da primeira entidade (debug)
+    let entitySpeed = 0;
+    if (previousState && previousState.entities && previousState.entities.length > 0 && currentState.entities.length > 0) {
+        const current = currentState.entities[0];
+        const previous = previousState.entities[0];
+        const dx = current.x - previous.x;
+        const dy = current.y - previous.y;
+        entitySpeed = Math.sqrt(dx * dx + dy * dy);
+    }
+
+    document.getElementById('debug-tick').textContent = currentState.tick;
+    document.getElementById('debug-fps').textContent = currentFps;
+    document.getElementById('debug-input').textContent = inputState.toString(2).padStart(5, '0');
+    document.getElementById('debug-player-speed').textContent = entitySpeed.toFixed(2);
+    document.getElementById('debug-ball-speed').textContent = currentState.entities.length.toString();
+    
+    // Placar
+    if (game.get_global_var) {
+        const scoreRed = Math.floor(game.get_global_var('score_red'));
+        const scoreBlue = Math.floor(game.get_global_var('score_blue'));
+        document.getElementById('score-red').textContent = scoreRed;
+        document.getElementById('score-blue').textContent = scoreBlue;
+    }
+    
+    // Ping
+    const ping = game.get_ping();
+    document.getElementById('debug-ping').textContent = ping >= 0 ? `${ping}ms` : '--';
+    
+    // Rollback stats
+    const rollbackEl = document.getElementById('debug-rollback');
+    if (rollbackEl && game.get_rollback_count) {
+        const rollbackCount = game.get_rollback_count();
+        const maxRollback = game.get_max_rollback_frames();
+        rollbackEl.textContent = rollbackCount > 0 ? `${rollbackCount} (max: ${maxRollback}f)` : '--';
+    }
+}
+
+/**
  * Loop principal de renderização
  * 
  * Implementa Fixed Timestep Accumulator para garantir determinismo:
@@ -1712,251 +1973,9 @@ function gameLoop(timestamp) {
     }
 
     if (game) {
-        // IMPORTANTE: Atualiza o estado da rede ANTES do loop de física
-        // O polling de WebRTC precisa rodar a cada frame de renderização,
-        // independentemente do timestep fixo de física. Isso permite que
-        // as mensagens de sinalização ICE sejam processadas continuamente
-        // para estabelecer conexões P2P.
-        if (game.poll_network) {
-            const justConnected = game.poll_network();
-            // Se acabou de conectar, reseta o accumulator do JS para sincronizar
-            // com o Rust (que também resetou seu accumulator interno)
-            if (justConnected) {
-                accumulator = 0;
-                console.log(`[SYNC] JS accumulator resetado! timestamp: ${Date.now()}`);
-            }
-        }
-        
-        // Acumula tempo real passado
-        accumulator += deltaTime;
-
-        // Inicializa currentState na primeira iteração
-        if (currentState === null) {
-            currentState = captureSnapshot(game);
-        }
-
-        // Processa física em passos fixos de 60Hz
-        while (accumulator >= FIXED_TIMESTEP) {
-            // Salva estado atual como anterior antes de atualizar
-            previousState = currentState;
-            
-            game.set_input(inputState);
-            game.update(FIXED_TIMESTEP);
-            
-            // Captura novo estado após atualização
-            currentState = captureSnapshot(game);
-            accumulator -= FIXED_TIMESTEP;
-        }
-
-        // Calcula alpha para interpolação (0.0 a 1.0)
-        const alpha = accumulator / FIXED_TIMESTEP;
-
-        // Renderização visual (roda livremente)
-        
-        // Obtém dimensões do campo
-        const fieldWidth = game.field_width();
-        const fieldHeight = game.field_height();
-        const goalWidth = stadiumVisuals?.goal_width || 10;
-        const goalHeight = stadiumVisuals?.goal_height || 140;
-
-        // Limpa tela inteira
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-        // Preenche tela inteira com a cor de fundo
-        ctx.fillStyle = COLORS.background;
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-        // === NOVA LÓGICA DE CÂMERA (usando dados do RenderState) ===
-        
-        // Interpola câmera entre estados para suavidade
-        let cameraRenderX, cameraRenderY, cameraRenderZoom;
-        
-        if (previousState && previousState.camera && interpolationEnabled) {
-            const effectiveAlpha = alpha * interpolationAlpha;
-            cameraRenderX = lerp(previousState.camera.x, currentState.camera.x, effectiveAlpha);
-            cameraRenderY = lerp(previousState.camera.y, currentState.camera.y, effectiveAlpha);
-            cameraRenderZoom = lerp(previousState.camera.zoom, currentState.camera.zoom, effectiveAlpha);
-        } else {
-            cameraRenderX = currentState.camera.x;
-            cameraRenderY = currentState.camera.y;
-            cameraRenderZoom = currentState.camera.zoom;
-        }
-        
-        // Aplica transformação da câmera
-        // A câmera é centralizada no canvas, depois translada para mostrar o mundo ao redor do ponto focal
-        ctx.save();
-        
-        // 1. Move a origem para o centro do canvas
-        ctx.translate(canvas.width / 2, canvas.height / 2);
-        
-        // 2. Aplica zoom
-        ctx.scale(cameraRenderZoom, cameraRenderZoom);
-        
-        // 3. Move para mostrar a posição da câmera no centro
-        ctx.translate(-cameraRenderX, -cameraRenderY);
-
-        // Desenha campo
-        drawField(fieldWidth, fieldHeight, goalWidth, goalHeight);
-
-        // === PASSADA 1: Desenha indicadores (anéis) por baixo das entidades ===
-        const localPlayerIndex = game.local_player_index ? game.local_player_index() : 0;
-        for (let i = 0; i < currentState.entities.length; i++) {
-            const current = currentState.entities[i];
-            if (current.controllerId === localPlayerIndex) {
-                const previous = (previousState && previousState.entities && previousState.entities[i]) 
-                    ? previousState.entities[i] 
-                    : current;
-                
-                let renderX, renderY;
-                if (interpolationEnabled) {
-                    const effectiveAlpha = alpha * interpolationAlpha;
-                    renderX = lerp(previous.x, current.x, effectiveAlpha);
-                    renderY = lerp(previous.y, current.y, effectiveAlpha);
-                } else {
-                    renderX = current.x;
-                    renderY = current.y;
-                }
-                
-                drawLocalPlayerIndicator(renderX, renderY, current.radius);
-                break; // Só há um jogador local
-            }
-        }
-
-        // === PASSADA 2: Desenha todas as entidades ===
-        for (let i = 0; i < currentState.entities.length; i++) {
-            const current = currentState.entities[i];
-            const previous = (previousState && previousState.entities && previousState.entities[i]) 
-                ? previousState.entities[i] 
-                : current;
-            
-            // Interpola posições usando as configurações do usuário
-            let renderX, renderY, renderRotation;
-            
-            if (interpolationEnabled) {
-                // Aplica interpolação configurável (linear padrão)
-                const effectiveAlpha = alpha * interpolationAlpha;
-                renderX = lerp(previous.x, current.x, effectiveAlpha);
-                renderY = lerp(previous.y, current.y, effectiveAlpha);
-                // Interpola rotação (cuidado com wrap-around de ângulos)
-                renderRotation = lerpAngle(previous.rotation || 0, current.rotation || 0, effectiveAlpha);
-            } else {
-                // Sem interpolação: snap direto para a posição física atual
-                renderX = current.x;
-                renderY = current.y;
-                renderRotation = current.rotation || 0;
-            }
-            
-            // Converte cor u32 RRGGBBAA para hex RGB (extrai os primeiros 24 bits)
-            const colorHex = '#' + ((current.color >>> 8) & 0xFFFFFF).toString(16).padStart(6, '0');
-            
-            // Converte border_color se existir (0 = sem cor de borda customizada)
-            const borderColorHex = current.borderColor && current.borderColor !== 0
-                ? '#' + ((current.borderColor >>> 8) & 0xFFFFFF).toString(16).padStart(6, '0')
-                : 'rgba(0, 0, 0, 0.3)';
-            
-            // Desenha baseado no tipo de forma
-            if (current.shapeType === 1) {
-                // === BOX (Retângulo com rotação) ===
-                const w = current.width;
-                const h = current.height;
-                
-                ctx.save();
-                ctx.translate(renderX, renderY);
-                ctx.rotate(renderRotation);
-                
-                // Desenha retângulo centrado
-                ctx.beginPath();
-                ctx.rect(-w / 2, -h / 2, w, h);
-                ctx.fillStyle = colorHex;
-                ctx.fill();
-                
-                // Borda (customizada ou padrão)
-                ctx.strokeStyle = borderColorHex;
-                ctx.lineWidth = 2;
-                ctx.stroke();
-                
-                ctx.restore();
-            } else {
-                // === CIRCLE (padrão) ===
-                // Círculos podem ter rotação visual (ex: indicador de direção)
-                if (renderRotation !== 0) {
-                    ctx.save();
-                    ctx.translate(renderX, renderY);
-                    ctx.rotate(renderRotation);
-                    
-                    // Desenha círculo
-                    ctx.beginPath();
-                    ctx.arc(0, 0, current.radius, 0, Math.PI * 2);
-                    ctx.fillStyle = colorHex;
-                    ctx.fill();
-                    
-                    // Borda (customizada ou padrão)
-                    ctx.strokeStyle = borderColorHex;
-                    ctx.lineWidth = 2;
-                    ctx.stroke();
-                    
-                    // Indicador de direção (linha do centro até a borda)
-                    ctx.beginPath();
-                    ctx.moveTo(0, 0);
-                    ctx.lineTo(current.radius * 0.8, 0);
-                    ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
-                    ctx.lineWidth = 2;
-                    ctx.stroke();
-                    
-                    ctx.restore();
-                } else {
-                    // Sem rotação - renderização simples (mais rápida)
-                    ctx.beginPath();
-                    ctx.arc(renderX, renderY, current.radius, 0, Math.PI * 2);
-                    ctx.fillStyle = colorHex;
-                    ctx.fill();
-                    
-                    // Borda (customizada ou padrão)
-                    ctx.strokeStyle = borderColorHex;
-                    ctx.lineWidth = 2;
-                    ctx.stroke();
-                }
-            }
-        }
-
-        ctx.restore();
-
-        // Calcula velocidades genéricas para debug (primeira entidade)
-        let entitySpeed = 0;
-        if (previousState && previousState.entities && previousState.entities.length > 0 && currentState.entities.length > 0) {
-            const current = currentState.entities[0];
-            const previous = previousState.entities[0];
-            const dx = current.x - previous.x;
-            const dy = current.y - previous.y;
-            entitySpeed = Math.sqrt(dx * dx + dy * dy);
-        }
-
-        // Atualiza debug info
-        document.getElementById('debug-tick').textContent = currentState.tick;
-        document.getElementById('debug-fps').textContent = currentFps;
-        document.getElementById('debug-input').textContent = inputState.toString(2).padStart(5, '0');
-        document.getElementById('debug-player-speed').textContent = entitySpeed.toFixed(2);
-        document.getElementById('debug-ball-speed').textContent = currentState.entities.length.toString();
-        
-        // Atualiza placar
-        if (game.get_global_var) {
-            const scoreRed = Math.floor(game.get_global_var('score_red'));
-            const scoreBlue = Math.floor(game.get_global_var('score_blue'));
-            document.getElementById('score-red').textContent = scoreRed;
-            document.getElementById('score-blue').textContent = scoreBlue;
-        }
-        
-        // Atualiza ping (apenas em modo online)
-        const ping = game.get_ping();
-        document.getElementById('debug-ping').textContent = ping >= 0 ? `${ping}ms` : '--';
-        
-        // Atualiza estatísticas de rollback (se disponível)
-        const rollbackEl = document.getElementById('debug-rollback');
-        if (rollbackEl && game.get_rollback_count) {
-            const rollbackCount = game.get_rollback_count();
-            const maxRollback = game.get_max_rollback_frames();
-            rollbackEl.textContent = rollbackCount > 0 ? `${rollbackCount} (max: ${maxRollback}f)` : '--';
-        }
+        const alpha = updatePhysics(deltaTime);
+        renderFrame(alpha);
+        updateDebugOverlay();
     }
 
     requestAnimationFrame(gameLoop);
