@@ -12,7 +12,7 @@ use crate::physics::{FieldWalls, GameInput};
 use std::collections::HashMap;
 
 use ggrs::{
-    Config, GgrsError, GgrsRequest, InputStatus, P2PSession, PlayerHandle, PlayerType,
+    Config, GgrsError, GgrsRequest, InputStatus, Message, P2PSession, PlayerHandle, PlayerType,
     SessionBuilder, SessionState,
 };
 use matchbox_socket::{PeerId, WebRtcSocket, WebRtcSocketBuilder, RtcIceServerConfig};
@@ -39,6 +39,125 @@ impl Config for MatchboxGgrsConfig {
     type Input = u8;
     type State = Vec<u8>;
     type Address = PeerId;
+}
+
+// ============================================================
+// Star Topology Socket Wrapper
+// ============================================================
+
+/// Marker byte for relay messages in star topology.
+/// Guaranteed to never collide with a valid bincode-serialized GGRS Message
+/// (which starts with a u32 LE enum variant index 0-6).
+const RELAY_MARKER: u8 = 0xFF;
+
+/// Star topology socket wrapper for GGRS.
+///
+/// Implements `NonBlockingSocket<PeerId>` by routing all peer-to-peer
+/// communication through the host node, creating a star topology.
+///
+/// ## Relay Protocol
+///
+/// Relay packets: `[0xFF][peer_uuid:16][payload:N]`
+///
+/// - **Peer → Host (relay):** `[0xFF][dest_uuid][ggrs_payload]`
+/// - **Host → Peer (forwarded):** `[0xFF][source_uuid][ggrs_payload]`
+/// - **Direct messages** (host↔peer): no prefix, processed normally.
+pub struct StarSocket {
+    /// The underlying WebRTC socket (SingleChannel)
+    inner: WebRtcSocket,
+    /// Whether this node is the host (central star node)
+    is_host: bool,
+    /// PeerId of the host (None if we ARE the host)
+    host_peer_id: Option<PeerId>,
+}
+
+impl StarSocket {
+    /// Creates a StarSocket for the host node.
+    /// The host relays messages between peers that aren't directly connected.
+    pub fn new_host(socket: WebRtcSocket) -> Self {
+        log("[STAR] Created host StarSocket (relay node)");
+        Self {
+            inner: socket,
+            is_host: true,
+            host_peer_id: None,
+        }
+    }
+
+    /// Creates a StarSocket for a peer node.
+    /// The peer routes all non-host messages through the host.
+    pub fn new_peer(socket: WebRtcSocket, host_peer_id: PeerId) -> Self {
+        log(&format!("[STAR] Created peer StarSocket (relay via host {:?})", host_peer_id));
+        Self {
+            inner: socket,
+            is_host: false,
+            host_peer_id: Some(host_peer_id),
+        }
+    }
+}
+
+impl ggrs::NonBlockingSocket<PeerId> for StarSocket {
+    fn send_to(&mut self, msg: &Message, addr: &PeerId) {
+        let payload = bincode::serialize(msg).expect("Failed to serialize GGRS message");
+
+        if self.is_host {
+            // Host: always send directly (connected to all peers)
+            self.inner.send(payload.into_boxed_slice(), *addr);
+        } else if Some(*addr) == self.host_peer_id {
+            // Peer: direct to host (no relay needed)
+            self.inner.send(payload.into_boxed_slice(), *addr);
+        } else {
+            // Peer: relay through host to reach another peer
+            let host = self.host_peer_id.expect("Peer must know host PeerId");
+            let mut buf = Vec::with_capacity(1 + 16 + payload.len());
+            buf.push(RELAY_MARKER);
+            buf.extend_from_slice(addr.0.as_bytes()); // destination UUID (16 bytes)
+            buf.extend_from_slice(&payload);
+            self.inner.send(buf.into_boxed_slice(), host);
+        }
+    }
+
+    fn receive_all_messages(&mut self) -> Vec<(PeerId, Message)> {
+        let raw_messages = self.inner.receive();
+        let mut ggrs_messages = Vec::new();
+
+        for (sender, packet) in raw_messages {
+            if !packet.is_empty() && packet[0] == RELAY_MARKER {
+                // Relay packet
+                if packet.len() < 17 {
+                    log("[STAR] Malformed relay packet (too short), skipping");
+                    continue;
+                }
+
+                let uuid_bytes: [u8; 16] = packet[1..17].try_into().unwrap();
+                let peer_uuid = PeerId(Uuid::from_bytes(uuid_bytes));
+                let payload = &packet[17..];
+
+                if self.is_host {
+                    // HOST: packet from peer, destined for another peer → forward
+                    let mut fwd = Vec::with_capacity(1 + 16 + payload.len());
+                    fwd.push(RELAY_MARKER);
+                    fwd.extend_from_slice(sender.0.as_bytes()); // original source UUID
+                    fwd.extend_from_slice(payload);
+                    self.inner.send(fwd.into_boxed_slice(), peer_uuid);
+                    // NOT for host's GGRS — don't add to ggrs_messages
+                } else {
+                    // PEER: packet relayed by host from another peer
+                    match bincode::deserialize::<Message>(payload) {
+                        Ok(msg) => ggrs_messages.push((peer_uuid, msg)),
+                        Err(e) => log(&format!("[STAR] Deserialize relayed msg failed: {:?}", e)),
+                    }
+                }
+            } else {
+                // Direct (non-relay) message
+                match bincode::deserialize::<Message>(&packet) {
+                    Ok(msg) => ggrs_messages.push((sender, msg)),
+                    Err(e) => log(&format!("[STAR] Deserialize direct msg failed: {:?}", e)),
+                }
+            }
+        }
+
+        ggrs_messages
+    }
 }
 
 /// Estado da conexão de rede
@@ -213,6 +332,9 @@ pub struct NetworkManager {
     
     /// Flag para indicar se já enviamos LobbyJoin (evita duplicatas)
     lobby_join_sent: bool,
+    
+    /// PeerId do host (armazenado pelos peers para relay na star topology)
+    host_peer_id: Option<PeerId>,
 }
 
 impl Default for NetworkManager {
@@ -248,6 +370,7 @@ impl NetworkManager {
             peer_spawn_config: PeerSpawnConfig::default(),
             first_frame_processed: false,
             lobby_join_sent: false,
+            host_peer_id: None,
         }
     }
     
@@ -572,6 +695,9 @@ impl NetworkManager {
             let state_bytes = &message[10..10 + state_len];
             self.game_state = GameState::deserialize(state_bytes);
             
+            // Armazena PeerId do host para relay na star topology
+            self.host_peer_id = Some(host_peer_id);
+            
             // Parse peer mappings: [player_index:1][peer_id:16 bytes] para cada peer
             let mut offset = 10 + state_len;
             self.peer_handles.clear();
@@ -848,7 +974,7 @@ impl NetworkManager {
         self.ggrs_input_delay
     }
 
-    /// Inicia a sessão GGRS como HOST
+    /// Inicia a sessão GGRS como HOST (star topology: host é o nó central)
     fn start_session_as_host(&mut self, _peers: Vec<PeerId>) -> Result<(), GgrsError> {
         let socket = self.socket.take().ok_or(GgrsError::InvalidRequest {
             info: "No socket available".to_string(),
@@ -879,14 +1005,16 @@ impl NetworkManager {
             }
         }
 
-        let session = builder.start_p2p_session(socket)?;
+        // Star topology: host wraps socket to relay messages between peers
+        let star_socket = StarSocket::new_host(socket);
+        let session = builder.start_p2p_session(star_socket)?;
         self.session = Some(session);
 
-        log(&format!("[GGRS] Host started session with {} players", num_players));
+        log(&format!("[GGRS] Host started STAR session with {} players", num_players));
         Ok(())
     }
     
-    /// Inicia a sessão GGRS como PEER
+    /// Inicia a sessão GGRS como PEER (star topology: peer roteia via host)
     /// Usa self.lobby_players como fonte da verdade (sincronizado via GameStart)
     fn start_session_as_peer(&mut self, num_players: usize) -> Result<(), GgrsError> {
         let socket = self.socket.take().ok_or(GgrsError::InvalidRequest {
@@ -895,6 +1023,11 @@ impl NetworkManager {
 
         let local_handle = self.local_handle.ok_or(GgrsError::InvalidRequest {
             info: "No local handle assigned".to_string(),
+        })?;
+        
+        // Star topology: peer needs host PeerId for relay routing
+        let host_peer = self.host_peer_id.ok_or(GgrsError::InvalidRequest {
+            info: "Host PeerId not known for star topology".to_string(),
         })?;
         
         let mut builder = SessionBuilder::<MatchboxGgrsConfig>::new()
@@ -928,10 +1061,12 @@ impl NetworkManager {
             }
         }
 
-        let session = builder.start_p2p_session(socket)?;
+        // Star topology: peer wraps socket to route non-host messages through host
+        let star_socket = StarSocket::new_peer(socket, host_peer);
+        let session = builder.start_p2p_session(star_socket)?;
         self.session = Some(session);
 
-        log(&format!("[GGRS] Peer started session as player {} with {} total players", 
+        log(&format!("[GGRS] Peer started STAR session as player {} with {} total players", 
             local_handle, num_players));
         Ok(())
     }
@@ -1079,6 +1214,7 @@ impl NetworkManager {
         self.lobby_players.clear();
         self.error_message = None;
         self.first_frame_processed = false;
+        self.host_peer_id = None;
     }
     
     /// Retorna o ping (RTT) em milissegundos para o peer remoto
