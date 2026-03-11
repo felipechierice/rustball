@@ -31,7 +31,7 @@ let players = get_players();  // Array de IDs de entidades com controller
 
 // === Controle de Câmera ===
 camera_track(LOCAL_PLAYER_ID);
-camera_set_smoothing(0.15);
+camera_set_smoothing(0.05);
 
 // === Posição da Bola ===
 let ball_pos = get_pos(BALL_ID);
